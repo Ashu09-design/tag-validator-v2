@@ -1779,6 +1779,24 @@ SDR_QUEUED_BEACON_WAIT = 9.0
 # How long to let a page settle before touching it.
 SDR_PAGE_SETTLE = 4.0
 
+# How long the not-in-SDR sweep may spend on one page.
+#
+# The sweep reloads the page once per stray control and then holds a
+# beacon window open, so twenty-odd of them cost a quarter of an hour -
+# longer than the rows the audit is actually for, and the pages after this
+# one never get reached. The rows come first; the sweep gets what time is
+# left and says what it did not reach. TV_SWEEP_BUDGET overrides it, and 0
+# lets the sweep run to the end however long it takes.
+def _sweep_budget():
+    try:
+        v = float(os.environ.get("TV_SWEEP_BUDGET", "") or 300)
+    except ValueError:
+        v = 300.0
+    return v if v > 0 else float('inf')
+
+
+SDR_SWEEP_MAX_SECONDS = _sweep_budget()
+
 # Read AND clear Adobe ActivityMap's s_sq cookie. ActivityMap records the
 # clicked link into s_sq at click time and only transmits it with the NEXT
 # page view — since the audit blocks navigation, the cookie itself is the
@@ -6430,15 +6448,38 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                                  "— checking each one" % len(leftovers) + os.linesep)
                 sys.stdout.flush()
 
+            # Everything this page's own rows proved goes to disk before the
+            # sweep starts. Rows were only checkpointed every fifth one, and
+            # the next checkpoint was after the whole sweep - so a run stopped
+            # during the sweep lost the finished rows since that fifth one as
+            # well as the sweep itself.
+            _flush(partial=True)
+
             seen_extra = set()
             page_extras = []
+            sweep_deadline = time.time() + SDR_SWEEP_MAX_SECONDS
             for xi, el in enumerate(leftovers):
+                if time.time() > sweep_deadline:
+                    sys.stdout.write(
+                        "[SDR]   not-in-SDR: out of time on this page - %d of %d "
+                        "control(s) not checked, moving on to the next page%s"
+                        % (len(leftovers) - xi, len(leftovers), os.linesep))
+                    sys.stdout.flush()
+                    break
                 key = _sweep_key(el)
                 if key in seen_extra:
                     continue
                 seen_extra.add(key)
                 name = (el.get("text") or "")[:60]
                 row_id = "x%d" % (len(extras) + 1)
+                # Announced before the work, not only after it. Each control
+                # costs a page load and a beacon window, and a line that only
+                # appeared on success left the run looking dead for a minute
+                # at a time.
+                sys.stdout.write("[SDR]   not-in-SDR [%d/%d] \"%s\" - testing%s"
+                                 % (xi + 1, len(leftovers), name[:34],
+                                    os.linesep))
+                sys.stdout.flush()
                 try:
                     # Fresh page per control. Clicking many things into one page
                     # state leaves the site re-rendered and its triggers detached,
