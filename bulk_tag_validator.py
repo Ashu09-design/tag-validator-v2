@@ -4875,6 +4875,45 @@ def _sdr_score_element(case, el, base_url=""):
     return score, text_score, name_score
 
 
+def _sdr_recover_checkpoint(sdr_path, sheet_name, start_url, ga4_id):
+    """What a run that died part-way through still proved.
+
+    validate_sdr checkpoints after every page, so the rows it finished
+    are already on disk even when the browser takes the process down
+    with it. Reading them back lets the caller write the filled workbook
+    and the flat report it would otherwise never reach - the difference
+    between handing over a partial QA pass and handing over nothing.
+    """
+    out = {"meta": {}, "results": [], "not_in_sdr": [],
+           "detected_ga4_ids": [], "ga4_id": ga4_id}
+    try:
+        with open('sdr_results.json', encoding='utf-8') as f:
+            saved = json.load(f)
+        # Only this run's own checkpoint. Run straight from the command line
+        # the file may still hold an earlier pass over a different sheet or
+        # site, and reporting those rows as this run's findings would put
+        # another site's verdicts in this operator's workbook.
+        same = ((saved.get("sheet") or "") == (sheet_name or saved.get("sheet") or "")
+                and (saved.get("start_url") or "") == (start_url or ""))
+        if same:
+            out["results"] = saved.get("results") or []
+            out["not_in_sdr"] = saved.get("not_in_sdr") or []
+            out["detected_ga4_ids"] = saved.get("detected_ga4_ids") or []
+        else:
+            sys.stdout.write("[SDR] the checkpoint on disk is from another run "
+                             "(sheet %r, %s) - ignoring it%s"
+                             % (saved.get("sheet"), saved.get("start_url"),
+                                os.linesep))
+            sys.stdout.flush()
+    except Exception:
+        pass
+    try:
+        out["meta"] = parse_sdr_file(sdr_path, sheet_name, base_url=start_url)
+    except Exception:
+        out["meta"] = {"sheet": sheet_name or ""}
+    return out
+
+
 async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                        ga4_id="", ga4_mode="specific", resume=False,
                        progress_path="sdr_results.json", qa_column="",
@@ -5084,11 +5123,42 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
             context.on("request", on_pw_request)
         except Exception:
             pass
+        # Nothing in a QA pass may block for the Playwright default of
+        # thirty seconds. The calls that pass no timeout of their own - an
+        # evaluate on a node that has since gone, a locator that never
+        # settles - are what turn a long run into one that looks hung with
+        # no line of output for minutes at a time.
+        context.set_default_timeout(10000)
+        context.set_default_navigation_timeout(45000)
         page = await context.new_page()
         await stealth_obj.apply_stealth_async(page)
         cdp = await context.new_cdp_session(page)
         await cdp.send("Network.enable")
         cdp.on("Network.requestWillBeSent", on_cdp_req)
+
+    def _already_recorded(case):
+        """Has this row already been given a verdict?
+
+        The guards below record a row as Not Tested when something goes
+        wrong. If the row had already finished, a second verdict would put
+        the same Excel row in the sheet twice.
+        """
+        row = case.get("excel_row")
+        return any(r.get("excel_row") == row for r in results)
+
+    # Errors that mean the tab or the browser itself is gone, as opposed to
+    # this one element being awkward. Carrying on in the same session after
+    # one of these makes every later row read "element not found", when the
+    # truth is that there was no page left to look at.
+    _LOST_SESSION = ("target closed", "target crashed", "page crashed",
+                     "browser has been closed", "browser closed",
+                     "page has been closed", "context or browser has been closed",
+                     "execution context was destroyed", "connection closed",
+                     "websocket")
+
+    def _session_lost(err):
+        t = str(err).lower()
+        return any(k in t for k in _LOST_SESSION)
 
     await _new_session(first=True)
 
@@ -5098,1428 +5168,1482 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                       if c["excel_row"] not in done_by_row]
         if not page_cases:
             continue
+        # One page must not be able to end the pass. Opening the page,
+        # instrumenting it, the rows themselves and the sweep afterwards all
+        # ran unguarded before this: a tab that crashed, or an execution
+        # context destroyed by a redirect, raised straight out of
+        # validate_sdr. The run stopped wherever that happened, every later
+        # page went untested, and the caller died before the filled workbook
+        # was written - which is what stopping part-way with no QA was.
+        try:
 
-        # SDR rows sometimes name a placeholder instead of a real page
-        # ("<providers name page>"). Those cannot be opened, and calling them
-        # failures would be misleading.
-        if not page_url or not page_url.lower().startswith("http"):
-            for c in page_cases:
-                _record(c, "SKIPPED",
-                        f"No testable page URL in SDR (value: '{c.get('page_url_raw') or 'blank'}')")
-            sys.stdout.write(f"[SDR] === SKIP '{page_url or '(blank)'}' "
-                             f"({len(page_cases)} cases, not a real URL) ===\n")
-            sys.stdout.flush()
-            continue
+            # SDR rows sometimes name a placeholder instead of a real page
+            # ("<providers name page>"). Those cannot be opened, and calling them
+            # failures would be misleading.
+            if not page_url or not page_url.lower().startswith("http"):
+                for c in page_cases:
+                    _record(c, "SKIPPED",
+                            f"No testable page URL in SDR (value: '{c.get('page_url_raw') or 'blank'}')")
+                sys.stdout.write(f"[SDR] === SKIP '{page_url or '(blank)'}' "
+                                 f"({len(page_cases)} cases, not a real URL) ===\n")
+                sys.stdout.flush()
+                continue
 
-        sys.stdout.write(f"[SDR] === {page_url} ({len(page_cases)} cases) ===\n")
-        sys.stdout.flush()
-
-        err = await _sdr_goto(page, page_url)
-        if err:
-            # Not a tagging failure. "Fail" in a QA column is a claim about the
-            # tag; nothing was tested here, and saying otherwise puts false
-            # failures in front of whoever reads the sheet. The row is marked
-            # Not Tested with the reason, which is what actually happened.
-            for c in page_cases:
-                _record(c, "SKIPPED",
-                        f"Page did not load after 3 attempts — nothing was tested "
-                        f"on this row: {err[:70]}")
-            sys.stdout.write("[SDR] %s did not answer after 3 attempts — %d row(s) "
-                             "left Not Tested" % (page_url, len(page_cases)) + os.linesep)
-            sys.stdout.flush()
-            continue
-
-        if await _sdr_try_login(page, auth_user, auth_pass):
-            sys.stdout.write("[SDR] Signed in through the login form on the page"
-                             + os.linesep)
+            sys.stdout.write(f"[SDR] === {page_url} ({len(page_cases)} cases) ===\n")
             sys.stdout.flush()
 
-        await asyncio.sleep(3)
-        await accept_cookies(page)
-        try:
-            await page.wait_for_load_state("networkidle", timeout=20000)
-        except Exception:
-            pass
-        await asyncio.sleep(SDR_PAGE_SETTLE)
+            # Start each page with an empty request log. Holding every
+            # request of every page for the whole run grew without bound on a
+            # long sheet, and the pass slowed to a crawl well before it ran
+            # out of memory. Bookmarks into this list are always taken and
+            # read within one page, so clearing here is safe.
+            all_requests.clear()
+            seen_req_keys.clear()
+            err = await _sdr_goto(page, page_url)
+            if err:
+                # Not a tagging failure. "Fail" in a QA column is a claim about the
+                # tag; nothing was tested here, and saying otherwise puts false
+                # failures in front of whoever reads the sheet. The row is marked
+                # Not Tested with the reason, which is what actually happened.
+                for c in page_cases:
+                    _record(c, "SKIPPED",
+                            f"Page did not load after 3 attempts — nothing was tested "
+                            f"on this row: {err[:70]}")
+                sys.stdout.write("[SDR] %s did not answer after 3 attempts — %d row(s) "
+                                 "left Not Tested" % (page_url, len(page_cases)) + os.linesep)
+                sys.stdout.flush()
+                continue
 
-        # Walk the page top to bottom before discovering anything. Most of
-        # these pages build their lower half lazily, so a scan done at the
-        # fold simply cannot see the promo blocks, tab strips and footer CTAs
-        # that SDR rows point at — those rows then resolve to a same-named
-        # control higher up the page and get judged against the wrong element.
-        try:
-            await page.evaluate("""async () => {
-                await new Promise((resolve) => {
-                    let total = 0;
-                    const step = 600;
-                    const timer = setInterval(() => {
-                        window.scrollBy(0, step);
-                        total += step;
-                        if (total >= document.body.scrollHeight || total > 25000) {
-                            clearInterval(timer);
-                            resolve();
-                        }
-                    }, 60);
-                });
-                window.scrollTo(0, 0);
-            }""")
-            await asyncio.sleep(2.0)
-        except Exception:
-            pass
+            if await _sdr_try_login(page, auth_user, auth_pass):
+                sys.stdout.write("[SDR] Signed in through the login form on the page"
+                                 + os.linesep)
+                sys.stdout.flush()
 
-        # Same preparation the click audit uses: keep clicks on-page, open
-        # every menu so hidden targets exist, wrap the tracking APIs, and get
-        # any consent dialog out of the way before measuring.
-        try:
-            await page.evaluate(BLOCK_NAVIGATION_JS)
-        except Exception:
-            pass
-        try:
-            await page.evaluate(EXPOSE_HIDDEN_JS)
-            await asyncio.sleep(0.6)
-        except Exception:
-            pass
-
-        discovered = {}
-
-        def _absorb(batch):
-            for b in batch or []:
-                if b.get("uid"):
-                    discovered[b["uid"]] = b
-
-        try:
-            _absorb(await page.evaluate(DISCOVER_CLICKABLES_JS))
-        except Exception:
-            pass
-
-        # Hover each top-level nav item so CSS-only dropdowns render, and
-        # click obvious menu openers — SDR rows routinely target sub-menu
-        # links that do not exist in the DOM until their parent opens.
-        try:
-            nav = page.locator('header a, header button, nav > a, nav > button, '
-                               'nav > ul > li > a, nav > ul > li > button, [aria-haspopup]')
-            for i in range(min(await nav.count(), 40)):
-                try:
-                    await nav.nth(i).hover(timeout=350, force=True, no_wait_after=True)
-                    await asyncio.sleep(0.2)
-                    _absorb(await page.evaluate(DISCOVER_CLICKABLES_JS))
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        # Only NAVIGATION openers get clicked. Content accordions match the
-        # same selectors, and opening them before testing changes the very
-        # thing under test: a disclosure button reports its current state, so
-        # a pre-expanded "Expand All" fires link_text "collapse all" and the
-        # row fails against an SDR that describes the page as a person finds
-        # it. Nav menus must be opened to reach sub-menu links; body
-        # accordions must be left exactly as the page loaded.
-        for sel in ('button[aria-label*="menu" i]', 'button[class*="hamburger" i]',
-                    'button[class*="menu-toggle" i]', '[aria-haspopup="true"]',
-                    'button[aria-expanded="false"]'):
+            await asyncio.sleep(3)
+            await accept_cookies(page)
             try:
-                loc = page.locator(sel)
-                for i in range(min(await loc.count(), 6)):
-                    el_o = loc.nth(i)
-                    if not await el_o.is_visible(timeout=250):
-                        continue
-                    if await el_o.evaluate("""e => {
-                        // Skip anything that is not inside a navigation region.
-                        let n = e, inNav = false;
-                        while (n && n !== document.body) {
-                            const tag = n.tagName || '';
-                            const role = (n.getAttribute && n.getAttribute('role') || '').toLowerCase();
-                            const id = (n.id || '').toLowerCase();
-                            const cls = (typeof n.className === 'string' ? n.className : '').toLowerCase();
-                            if (tag === 'HEADER' || tag === 'NAV' || role === 'banner'
-                                || role === 'navigation' || /header|navbar|nav-|menu/.test(id + ' ' + cls)) {
-                                inNav = true;
-                                break;
-                            }
-                            n = n.parentElement;
-                        }
-                        if (!inNav) return true;
-                        n = e;
-                        while (n && n !== document.body) {
-                            const id = (n.id || '').toLowerCase();
-                            const cls = (typeof n.className === 'string' ? n.className : '').toLowerCase();
-                            if (/cookie|consent|onetrust|optanon|privacy/.test(id + ' ' + cls)) return true;
-                            n = n.parentElement;
-                        }
-                        return false;
-                    }"""):
-                        continue
-                    await el_o.click(force=True, timeout=800, no_wait_after=True)
-                    await asyncio.sleep(0.45)
-                    _absorb(await page.evaluate(DISCOVER_CLICKABLES_JS))
+                await page.wait_for_load_state("networkidle", timeout=20000)
             except Exception:
                 pass
-        try:
-            await page.evaluate(EXPOSE_HIDDEN_JS)
-            await asyncio.sleep(0.4)
-            _absorb(await page.evaluate(DISCOVER_CLICKABLES_JS))
-        except Exception:
-            pass
+            await asyncio.sleep(SDR_PAGE_SETTLE)
 
-        try:
-            await page.evaluate(CLOSE_CONSENT_UI_JS)
-        except Exception:
-            pass
-        try:
-            await page.evaluate(BLOCK_NAVIGATION_JS)
-            await page.evaluate(INSTRUMENT_TRACKING_JS)
-            await page.evaluate(HARVEST_TRACKING_JS)
-        except Exception:
-            pass
-
-        # Whole-page text, used to tell "this content is gone from the site"
-        # apart from "the control is here but did not match this row".
-        try:
-            page_text = _norm_str(await page.evaluate("() => document.body.innerText"))
-        except Exception:
-            page_text = ""
-
-        # The menu-expansion sweep above found things that are not visible in
-        # the page's resting state; keep that as a fallback pool.
-        base_elements = list(discovered.values())
-        elements = base_elements
-        sys.stdout.write(f"[SDR]   {len(base_elements)} clickable elements available for matching\n")
-        sys.stdout.flush()
-
-        async def _reset_page():
-            """Open the page again in a fresh session, and rebuild the list.
-
-            Needed between candidate attempts for one SDR row. The first click
-            can open a form, switch a tab or expand a panel, and the second
-            candidate then gets clicked in a page state that never occurs for
-            a real user — which is how the hero "Find a Provider" kept being
-            reported for the row that means the promo one further down.
-
-            A new context, not a reload: this site binds its own click tags
-            only on a session's first page load, so everything tested after a
-            reload lost site_link and exit_link and read as untagged.
-            """
+            # Walk the page top to bottom before discovering anything. Most of
+            # these pages build their lower half lazily, so a scan done at the
+            # fold simply cannot see the promo blocks, tab strips and footer CTAs
+            # that SDR rows point at — those rows then resolve to a same-named
+            # control higher up the page and get judged against the wrong element.
             try:
-                await _new_session()
-                await _sdr_goto(page, page_url)
-                await _sdr_try_login(page, auth_user, auth_pass)
-                await asyncio.sleep(2.0)
-                await accept_cookies(page)
-                try:
-                    await page.wait_for_load_state("networkidle", timeout=12000)
-                except Exception:
-                    pass
                 await page.evaluate("""async () => {
                     await new Promise((resolve) => {
                         let total = 0;
+                        const step = 600;
                         const timer = setInterval(() => {
-                            window.scrollBy(0, 600); total += 600;
+                            window.scrollBy(0, step);
+                            total += step;
                             if (total >= document.body.scrollHeight || total > 25000) {
-                                clearInterval(timer); resolve();
+                                clearInterval(timer);
+                                resolve();
                             }
                         }, 60);
                     });
                     window.scrollTo(0, 0);
                 }""")
-                await asyncio.sleep(1.2)
-                await page.evaluate(BLOCK_NAVIGATION_JS)
-                await page.evaluate(EXPOSE_HIDDEN_JS)
-                await page.evaluate(CLOSE_CONSENT_UI_JS)
-                await page.evaluate(INSTRUMENT_TRACKING_JS)
-                await page.evaluate(HARVEST_TRACKING_JS)
-                await asyncio.sleep(0.4)
-                batch = await page.evaluate(DISCOVER_CLICKABLES_JS)
-                return [b for b in (batch or []) if b.get("uid")]
+                await asyncio.sleep(2.0)
             except Exception:
-                return []
+                pass
 
-        async def _fresh_elements():
-            """Re-scan (and re-stamp) the page right before a click.
-
-            These pages re-render after every interaction — an accordion that
-            read "Expand: X" becomes "Collapse: X", React swaps nodes, and the
-            data-tvuid stamped minutes ago goes with them. Matching against a
-            list captured once at page load quietly drifts onto stale or wrong
-            elements, so the list is refreshed per row.
-            """
+            # Same preparation the click audit uses: keep clicks on-page, open
+            # every menu so hidden targets exist, wrap the tracking APIs, and get
+            # any consent dialog out of the way before measuring.
             try:
-                batch = await page.evaluate(DISCOVER_CLICKABLES_JS)
-                return [b for b in (batch or []) if b.get("uid")]
+                await page.evaluate(BLOCK_NAVIGATION_JS)
             except Exception:
-                return []
-
-        # Everything the SDR rows on this page end up clicking, so the sweep
-        # afterwards can tell specified from unspecified.
-        tested_keys = set()
-
-        # Set when a row leaves the page in another state — a row that names a
-        # toggle collapses the panel it tested. Revealing again is itself a
-        # burst of tracked clicks on some sites, so it is done when something
-        # actually changed rather than before every row.
-        state_dirty = False
-
-        for ci, case in enumerate(page_cases):
-            label = (case.get("button_name") or case.get("link_text") or "")[:34]
-
-            # Not every SDR row describes a click. Page-load, history-change
-            # and page-view rows have no button to press, and consent-banner
-            # rows are deliberately out of scope for the audit. Calling those
-            # "Fail — element not found" would be wrong: nothing was tested.
-            # A row can name an event and still name nothing to click. Report
-            # it as untested rather than dropping it from the sheet entirely.
-            if not case.get("identifiable", True):
-                _record(case, "SKIPPED",
-                        "Row names no control — it has no Link/Button Name, Link Text "
-                        "or Link URL to find on the page")
-                sys.stdout.write(f"[SDR]   [{ci+1}/{len(page_cases)}] \"{label}\" -> NO TARGET (skipped)\n")
-                sys.stdout.flush()
-                continue
-
-            _ct = (case.get("click_type") or "").lower()
-            _nm = (case.get("button_name") or "").lower()
-            _blob = _ct + " " + _nm
-            if any(k in _blob for k in ("page load", "page view", "pageview",
-                                        "history change", "scroll", "page_load",
-                                        "timer", "impression")):
-                _record(case, "SKIPPED",
-                        f"Not a click test — SDR marks this as '{case.get('click_type') or case.get('button_name')}'")
-                sys.stdout.write(f"[SDR]   [{ci+1}/{len(page_cases)}] \"{label}\" -> NOT A CLICK (skipped)\n")
-                sys.stdout.flush()
-                continue
-            # Consent links ("Cookie Settings", "Your Privacy Choices") used to
-            # be refused here. They are ordinary tracked links and the sheet
-            # expects them to fire, so they are tested like any other row; the
-            # panel they open is dismissed afterwards so it cannot cover the
-            # rows that follow.
-
-            # --- locate the element this SDR row is about ---
-            # Two passes. If ANY element's label agrees with the row's name,
-            # only those are considered; a link URL on its own is too weak to
-            # pick between rows that all point at the same destination. Only
-            # when nothing matches by label (icon buttons, logos, image links)
-            # does a URL-only match get to win.
-            # Match against the page as it is NOW, not as it was before the
-            # previous row's click re-rendered it.
-            # The row before may have left the page in another state: a row
-            # that names a toggle collapses the panel it just tested, and
-            # everything inside that panel then stops existing for the rows
-            # that follow — which is how the ISI phone number went missing and
-            # its row landed on the footer's phone number instead.
-            if state_dirty:
-                # The row before moved something that stays moved: a carousel
-                # advanced, a card turned over, a panel collapsed. Re-revealing
-                # does not undo any of that, and the rows after it were being
-                # judged on a page arranged by the audit rather than the one a
-                # visitor meets. Start this row from a page that has just
-                # loaded instead.
-                refreshed = await _reset_page()
-                if refreshed:
-                    base_elements = refreshed
-                state_dirty = False
-            fresh = await _fresh_elements()
-            elements = fresh or base_elements
-
-            def _score_all(cands):
-                out = []
-                for e in cands:
-                    sc, tsc, nsc = _sdr_score_element(case, e, page_url)
-                    if sc > 0:
-                        out.append((sc, tsc, nsc, e))
-                return out
-
-            want_region = _sdr_region(case)
-
-            def _pick_best(cands):
-                # When the sheet pins the row to a region, a same-named control
-                # in a different region is simply not what the row is about.
-                # The Skinvive logo sits in both the header and the footer with
-                # identical text and link; without this the header one wins
-                # every time and the footer row is judged against it.
-                # ...but only when that region actually holds something that
-                # answers to the row's name. A Location like
-                # "header - more from allergan aesthetics" describes a menu
-                # whose links the page renders in the body; binding on the word
-                # "header" alone would throw the real links away and report the
-                # row as missing.
-                if want_region:
-                    in_region = [x for x in cands
-                                 if _sdr_el_in_region(x[3], want_region) and x[2] > 0]
-                    if in_region:
-                        cands = in_region
-                # Only a STRONG label match counts as agreement — exact, a
-                # substring, or near-total word overlap. Anything weaker is
-                # coincidence: "Expand All" shares "all" with "View All FAQs",
-                # and "Botox Logo" shares "botox" with "About BOTOX Cosmetic".
-                # Promoting those into the tier would let a coincidental word
-                # beat the element the row's link URL actually points at.
-                by_name = [x for x in cands if x[2] >= 8]
-                by_text = [x for x in cands if x[1] >= 8]
-                pool = by_name or by_text or cands
-                b, bs = None, 0
-                for sc, tsc, nsc, e in pool:
-                    if sc > bs:
-                        b, bs = e, sc
-                return b, bs
-
-            def _ordered(cands):
-                """Best-first, but only within the tier that actually agrees."""
-                reg = _sdr_region(case)
-                if reg:
-                    in_reg = [x for x in cands
-                              if _sdr_el_in_region(x[3], reg) and x[2] > 0]
-                    if in_reg:
-                        cands = in_reg
-                by_name = [x for x in cands if x[2] >= 8]
-                by_text = [x for x in cands if x[1] >= 8]
-                pool = by_name or by_text or cands
-                return [e for _s, _t, _n, e in sorted(pool, key=lambda x: -x[0])]
-
-            scored_now = _score_all(elements)
-            best, best_score = _pick_best(scored_now)
-            candidates = _ordered(scored_now)
-            # Hidden targets (collapsed sub-menu links) only exist in the pool
-            # captured while the menus were forced open.
-            if (best is None or best_score < 4) and elements is not base_elements:
-                alt = _score_all(base_elements)
-                b2, bs2 = _pick_best(alt)
-                if bs2 > best_score:
-                    best, best_score = b2, bs2
-                    candidates = _ordered(alt)
-            # A toggle the row names by state — "… - See more" — is gone from
-            # the page once the reveal pass has flipped it to "See Less", and
-            # the row then gets judged on whatever else scored closest. Put the
-            # toggle back into the state the row names and look again.
-            toggled = False
-            _want_state, _other_state = _sdr_toggle_state(case.get("button_name") or "")
-            if _want_state:
-                # Testing a toggle means clicking it, which leaves the panel in
-                # the other state for whatever row comes next.
-                state_dirty = True
-            if (_want_state
-                    and not any(_want_state in _norm_str(e.get("text")) for e in elements)):
-                _flip = next((e for e in elements
-                              if _norm_str(e.get("text")) == _other_state), None)
-                if _flip is not None:
-                    try:
-                        _fl = page.locator(f'[data-tvuid="{_flip["uid"]}"]').first
-                        if await _fl.count() > 0:
-                            await _fl.click(timeout=2500)
-                            await asyncio.sleep(0.9)
-                            # Flipping the toggle is itself a tracked click on
-                            # this site, and its beacon is queued like any
-                            # other. Let it go out before the row opens its own
-                            # window, or the row is judged on the audit's
-                            # housekeeping click.
-                            # Flipping is itself a tracked click here, and the
-                            # site labels a toggle's event with the state it
-                            # lands on — so the flip's beacon looks exactly
-                            # like the one this row is waiting for. Hold until
-                            # that beacon has gone out (a click report, not the
-                            # scroll and compliance hits that ride along), so
-                            # the row's own window starts clean.
-                            _flip_until = time.time() + SDR_QUEUED_BEACON_WAIT
-                            _flip_from = len(all_requests)
-                            while time.time() < _flip_until:
-                                await asyncio.sleep(0.25)
-                                if any(_sdr_is_click_event(ev.get("event"))
-                                       for r in all_requests[_flip_from:]
-                                       if '/g/collect' in r["url"]
-                                       for ev in parse_ga4_event(r["url"], r["post"])):
-                                    break
-                            await asyncio.sleep(1.0)
-                            toggled = True
-                            state_dirty = True
-                            elements = await _fresh_elements()
-                            scored_now = _score_all(elements)
-                            best, best_score = _pick_best(scored_now)
-                            candidates = _ordered(scored_now)
-                            sys.stdout.write(
-                                f"[SDR]   put '{_other_state}' back to '{_want_state}'"
-                                f" so this row's control exists\n")
-                            sys.stdout.flush()
-                    except Exception:
-                        pass
-
-            if best is None or best_score < 4:
-                # Distinguish "this content is no longer on the page" from
-                # "the control is there but could not be matched". The first
-                # means the SDR has drifted from the live site and the row
-                # needs rewriting; the second is a matching problem. Guessing
-                # between them wastes the reader's time.
-                detail = ""
-                probe = (_sdr_location_detail(case) or case.get("button_name") or "").strip()
-                if probe and page_text:
-                    if _norm_str(probe) and _norm_str(probe) not in page_text:
-                        detail = (f" — the text '{probe}' does not appear anywhere on this page,"
-                                  f" so this content looks to have been removed or moved since"
-                                  f" the SDR was written")
-                    else:
-                        detail = (f" — '{probe}' does appear on the page, so the control exists"
-                                  f" but could not be matched to this row")
-                _record(case, "FAIL",
-                        f"Element not found on page (looked for name '{case.get('button_name')}'"
-                        f"{', url ' + case['link_url'] if case.get('link_url') else ''}){detail}")
-                sys.stdout.write(f"[SDR]   [{ci+1}/{len(page_cases)}] \"{label}\" -> NOT FOUND\n")
-                sys.stdout.flush()
-                continue
-
-            # A row is often ambiguous: several controls share a name and the
-            # SDR tells them apart only by Location ("footer_promo", "isi
-            # banner"). Guessing once and reporting the result gives confident
-            # but wrong data — a header link judged against a footer row.
-            # Instead, try the best candidates in turn and keep whichever one
-            # actually satisfies the row. The first clean pass wins; otherwise
-            # the closest fit is reported, so the reasons describe the element
-            # the row most plausibly meant.
-            attempts = []
-            for _cand_i, _cand_meta in enumerate(candidates[:SDR_MAX_CANDIDATES]):
-                best = _cand_meta
-                if _cand_i > 0:
-                    # Start this attempt from a page in its resting state, then
-                    # find the same control again by fingerprint — the uid it
-                    # carried belongs to the previous, now-discarded scan.
-                    refreshed = await _reset_page()
-                    want_fp = _sdr_element_fp(_cand_meta)
-                    again = next((e for e in refreshed
-                                  if _sdr_element_fp(e) == want_fp), None)
-                    if again is None:
-                        continue
-                    best = again
-                loc_el = None
-                try:
-                    cand = page.locator(f'[data-tvuid="{best["uid"]}"]')
-                    if await cand.count() > 0:
-                        loc_el = cand.first
-                except Exception:
-                    pass
-                if loc_el is None:
-                    continue   # stale handle; try the next candidate
-
-                # --- make it visible / reachable ---
-                try:
-                    if not await loc_el.is_visible(timeout=400):
-                        await page.evaluate(EXPOSE_HIDDEN_JS)
-                        await asyncio.sleep(0.35)
-                    if not await loc_el.is_visible(timeout=300):
-                        # Still hidden: it sits inside something collapsed —
-                        # an ISI tray, an accordion, a closed sub-menu. Open
-                        # the ancestors that own it. Without this the click
-                        # lands on a node the page is not showing, no handler
-                        # runs, and the row is judged on whatever the next
-                        # candidate happens to fire.
-                        await loc_el.evaluate("""e => {
-                            let node = e;
-                            const toOpen = [];
-                            while (node && node !== document.body) {
-                                node = node.parentElement;
-                                if (!node) break;
-                                const expanded = node.getAttribute('aria-expanded');
-                                const hasPopup = node.getAttribute('aria-haspopup');
-                                const cls = (typeof node.className === 'string' ? node.className : '').toLowerCase();
-                                if (expanded === 'false' || hasPopup
-                                        || /isi|accordion|collapse|drawer|tray/.test(cls)) {
-                                    toOpen.unshift(node);
-                                }
-                            }
-                            for (const p of toOpen) {
-                                const trig = p.querySelector(
-                                    ':scope > button, :scope > a, :scope > [role="button"], button');
-                                const t = trig || p;
-                                try {
-                                    t.dispatchEvent(new MouseEvent('mouseenter', {bubbles: true}));
-                                    t.click();
-                                } catch (err) {}
-                            }
-                        }""")
-                        await asyncio.sleep(0.6)
-                except Exception:
-                    pass
-
-
-                # Clear any consent panel before EVERY click, not only when a
-                # hit-test has already failed. OneTrust's preference centre
-                # lays a full-page dark filter over everything, and Playwright
-                # reports exactly that: "onetrust-pc-dark-filter ... intercepts
-                # pointer events". While it is up, no real click can land, so
-                # the audit falls back to dispatching on the node — which the
-                # tag manager's link triggers ignore, and the row is recorded
-                # as firing nothing. Testing the consent links themselves
-                # makes this panel appear far more often, so it is closed on
-                # the way in to every row.
-                try:
-                    await page.evaluate(CLOSE_CONSENT_UI_JS)
-                except Exception:
-                    pass
-                # Put the element in the MIDDLE of the viewport, not merely
-                # somewhere in it. Sticky headers and pinned ISI banners live
-                # at the top and bottom edges, and "scroll into view" happily
-                # leaves an element underneath one of them — Playwright's own
-                # words on this page: "aaaem-isi-banner subtree intercepts
-                # pointer events". The centre is the one band nothing pins
-                # itself to.
-                try:
-                    await loc_el.scroll_into_view_if_needed(timeout=2500)
-                    # scrollIntoView scrolls the nearest scrollable ancestor,
-                    # which for content inside an ISI tray is that tray and not
-                    # the window — the element ends up perfectly centred inside
-                    # a box that is itself off-screen, and elementFromPoint at
-                    # its centre returns null. Move the window itself until the
-                    # element really is in the middle of the viewport, away
-                    # from the sticky bars pinned to the top and bottom edges.
-                    await loc_el.evaluate("""e => {
-                        e.scrollIntoView({block: 'center', inline: 'center'});
-                        for (let i = 0; i < 3; i++) {
-                            const r = e.getBoundingClientRect();
-                            const mid = r.top + r.height / 2;
-                            if (mid > innerHeight * 0.3 && mid < innerHeight * 0.7) break;
-                            window.scrollBy(0, mid - innerHeight / 2);
-                        }
-                    }""")
-                except Exception:
-                    pass
+                pass
+            try:
+                await page.evaluate(EXPOSE_HIDDEN_JS)
                 await asyncio.sleep(0.6)
+            except Exception:
+                pass
 
-                # Only a carousel's current slide can be clicked. The row names
-                # a card — "meet the artisan - Baggu Bag" — that may be several
-                # slides along, and clicking it where it sits lands on whatever
-                # card is showing instead. This is the last thing done before
-                # the click: the vertical scrolling above moves the strip back
-                # if it runs afterwards.
-                try:
-                    _rev = await loc_el.evaluate(CAROUSEL_REVEAL_JS)
-                    if _rev and _rev.get("inCarousel"):
-                        # Whatever this row does to the carousel outlives it.
-                        state_dirty = True
-                    if _rev and _rev.get("tries"):
-                        sys.stdout.write(
-                            "[SDR]   advanced the carousel %d slide(s) to reach this row's card\n"
-                            % _rev["tries"])
-                        sys.stdout.flush()
-                except Exception:
-                    pass
+            discovered = {}
 
-                # --- drain, then open this case's capture window ---
-                try:
-                    await page.evaluate(HARVEST_TRACKING_JS)
-                    await page.evaluate(READ_CLEAR_WITNESS_JS)
-                except Exception:
-                    pass
-                await asyncio.sleep(0.15)
-                bookmark = len(all_requests)
-                current_cid["v"] = ci
+            def _absorb(batch):
+                for b in batch or []:
+                    if b.get("uid"):
+                        discovered[b["uid"]] = b
 
-                hit = None
-                try:
-                    hit = await loc_el.evaluate("""(e) => {
-                        const rectOf = (n) => {
-                            let q = n.getBoundingClientRect();
-                            if (q.width > 2 && q.height > 2) return q;
-                            for (const c of n.getClientRects()) {
-                                if (c.width > 2 && c.height > 2) return c;
-                            }
-                            for (const k of n.children) {
-                                const kr = k.getBoundingClientRect();
-                                if (kr.width > 2 && kr.height > 2) return kr;
-                            }
-                            return q;
-                        };
-                        const r = rectOf(e);
-                        if (!r.width || !r.height) return {ok: false, reason: 'no-box'};
-                        const c = [[r.x + r.width/2, r.y + r.height/2],
-                                   [r.x + r.width*0.25, r.y + r.height/2],
-                                   [r.x + r.width*0.75, r.y + r.height/2]];
-                        for (const [x, y] of c) {
-                            if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) continue;
-                            const t = document.elementFromPoint(x, y);
-                            if (t && (t === e || e.contains(t) || t.contains(e))) return {ok: true, x, y};
-                        }
-                        const t0 = document.elementFromPoint(r.x + r.width/2, r.y + r.height/2);
-                        return {ok: false,
-                                blocker: t0 ? (t0.tagName + '.' + String(t0.className || '').slice(0,44)) : 'null'};
-                    }""")
-                except Exception:
-                    pass
-                el_res_blocked = ((hit or {}).get("blocker")
-                                  or ("ok" if (hit or {}).get("ok") else "?"))
-                # A control with no box at all is not broken — some only
-                # materialise at a certain scroll position. The back-to-top
-                # arrow is display:none until the page has moved, so at the
-                # top of the page it measures zero and cannot be clicked.
-                # Move down the page and look again before giving up on it.
-                if hit and not hit.get("ok") and hit.get("reason") == "no-box":
-                    # A control with no box is not necessarily absent. Two
-                    # different situations produce it, and both are ordinary:
-                    # the navigation is collapsed behind a menu button (every
-                    # nav link then measures zero), or the control only
-                    # materialises once the page has been scrolled. Try
-                    # opening the menu first, then moving down the page.
+            try:
+                _absorb(await page.evaluate(DISCOVER_CLICKABLES_JS))
+            except Exception:
+                pass
+
+            # Hover each top-level nav item so CSS-only dropdowns render, and
+            # click obvious menu openers — SDR rows routinely target sub-menu
+            # links that do not exist in the DOM until their parent opens.
+            try:
+                nav = page.locator('header a, header button, nav > a, nav > button, '
+                                   'nav > ul > li > a, nav > ul > li > button, [aria-haspopup]')
+                for i in range(min(await nav.count(), 40)):
                     try:
-                        await page.evaluate(EXPOSE_HIDDEN_JS)
-                        await page.evaluate("""() => {
-                            const sels = [
-                                'button[aria-label*="menu" i]', 'button[aria-label*="navigation" i]',
-                                'button[class*="hamburger" i]', 'button[class*="menu-toggle" i]',
-                                'button[class*="nav-toggle" i]', 'button[class*="navbar-toggle" i]',
-                                '[aria-haspopup="true"]', 'button[aria-expanded="false"]',
-                                '[class*="menu-icon" i]', '[class*="burger" i]'];
-                            for (const sel of sels) {
-                                for (const n of document.querySelectorAll(sel)) {
-                                    const r = n.getBoundingClientRect();
-                                    if (r.width < 3 || r.height < 3) continue;
-                                    const blob = ((n.id || '') + ' ' +
-                                        (typeof n.className === 'string' ? n.className : '')).toLowerCase();
-                                    if (/cookie|consent|onetrust|optanon|privacy/.test(blob)) continue;
-                                    try { n.click(); } catch (e) {}
-                                }
-                            }
-                        }""")
-                        await asyncio.sleep(0.9)
-                        hit = await loc_el.evaluate(PIERCE_OVERLAY_JS)
+                        await nav.nth(i).hover(timeout=350, force=True, no_wait_after=True)
+                        await asyncio.sleep(0.2)
+                        _absorb(await page.evaluate(DISCOVER_CLICKABLES_JS))
                     except Exception:
                         pass
-                    for depth in (900, 2000, 4000):
-                        if hit and hit.get("ok"):
-                            break
-                        try:
-                            await page.evaluate("window.scrollTo(0, %d)" % depth)
-                            await asyncio.sleep(0.7)
-                            hit = await loc_el.evaluate(PIERCE_OVERLAY_JS)
-                        except Exception:
-                            break
-                    el_res_blocked = ((hit or {}).get("reason")
-                                      or ("ok" if (hit or {}).get("ok") else "?"))
-
-                # Nothing at all at the element's centre means it is not
-                # really on screen, however "visible" it reports as — the ISI
-                # links sit inside a tray that is scrolled or collapsed, so
-                # their rect lands outside the viewport entirely. Opening the
-                # tray puts them where a person would see them.
-                if hit and not hit.get("ok") and str(hit.get("blocker")) in ("null", "None", ""):
-                    try:
-                        await loc_el.evaluate("""e => {
-                            let n = e;
+            except Exception:
+                pass
+            # Only NAVIGATION openers get clicked. Content accordions match the
+            # same selectors, and opening them before testing changes the very
+            # thing under test: a disclosure button reports its current state, so
+            # a pre-expanded "Expand All" fires link_text "collapse all" and the
+            # row fails against an SDR that describes the page as a person finds
+            # it. Nav menus must be opened to reach sub-menu links; body
+            # accordions must be left exactly as the page loaded.
+            for sel in ('button[aria-label*="menu" i]', 'button[class*="hamburger" i]',
+                        'button[class*="menu-toggle" i]', '[aria-haspopup="true"]',
+                        'button[aria-expanded="false"]'):
+                try:
+                    loc = page.locator(sel)
+                    for i in range(min(await loc.count(), 6)):
+                        el_o = loc.nth(i)
+                        if not await el_o.is_visible(timeout=250):
+                            continue
+                        if await el_o.evaluate("""e => {
+                            // Skip anything that is not inside a navigation region.
+                            let n = e, inNav = false;
                             while (n && n !== document.body) {
-                                const cls = (typeof n.className === 'string' ? n.className : '').toLowerCase();
+                                const tag = n.tagName || '';
+                                const role = (n.getAttribute && n.getAttribute('role') || '').toLowerCase();
                                 const id = (n.id || '').toLowerCase();
-                                if (/isi|accordion|collapse|drawer|tray|expand/.test(cls + ' ' + id)) {
-                                    const t = n.querySelector('button, [role="button"]');
-                                    if (t) { try { t.click(); } catch (err) {} }
+                                const cls = (typeof n.className === 'string' ? n.className : '').toLowerCase();
+                                if (tag === 'HEADER' || tag === 'NAV' || role === 'banner'
+                                    || role === 'navigation' || /header|navbar|nav-|menu/.test(id + ' ' + cls)) {
+                                    inNav = true;
+                                    break;
                                 }
                                 n = n.parentElement;
                             }
-                        }""")
-                        await asyncio.sleep(0.8)
-                        await loc_el.evaluate("""e => {
-                            e.scrollIntoView({block: 'center', inline: 'center'});
-                            const r = e.getBoundingClientRect();
-                            const mid = r.top + r.height / 2;
-                            if (mid < 0 || mid > innerHeight) window.scrollBy(0, mid - innerHeight / 2);
-                        }""")
-                        await asyncio.sleep(0.5)
-                        hit = await loc_el.evaluate(PIERCE_OVERLAY_JS)
-                        el_res_blocked = ((hit or {}).get("reason")
-                                          or ("ok" if (hit or {}).get("ok") else "?"))
-                    except Exception:
-                        pass
-
-                pierced = False
-                if not (hit and hit.get("ok")):
-                    try:
-                        await page.evaluate(CLOSE_CONSENT_UI_JS)
-                        await page.keyboard.press("Escape")
-                        await asyncio.sleep(0.2)
-                        hit = await loc_el.evaluate(PIERCE_OVERLAY_JS)
-                        pierced = True
-                    except Exception:
-                        pass
-
-                # The control is open and reachable at this instant; once it
-                # is clicked the menu holding it usually closes and there is
-                # nothing left to point at. So the picture is taken now.
-                shot_click = await _sdr_capture_click_shot(
-                    page, SDR_SHOT_DIR, case["excel_row"], len(attempts) + 1,
-                    best.get("uid"))
-
-                clicked, click_method = False, ""
-                if hit and hit.get("ok"):
-                    try:
-                        for t in ("mouseMoved", "mousePressed", "mouseReleased"):
-                            args = {"type": t, "x": hit["x"], "y": hit["y"]}
-                            if t != "mouseMoved":
-                                args.update({"button": "left", "clickCount": 1})
-                            await cdp.send("Input.dispatchMouseEvent", args)
-                            if t == "mousePressed":
-                                await asyncio.sleep(0.05)
-                        clicked, click_method = True, "cdp-click"
-                    except Exception:
-                        pass
-                if not clicked:
-                    try:
-                        await loc_el.evaluate("e => e.click()")
-                        clicked, click_method = True, "js-click"
-                    except Exception:
-                        pass
-                if pierced:
-                    try:
-                        await page.evaluate(RESTORE_OVERLAY_JS)
-                    except Exception:
-                        pass
-
-                verified = False
-                if clicked:
-                    await asyncio.sleep(0.25)
-                    try:
-                        w = await page.evaluate(READ_CLEAR_WITNESS_JS)
-                        verified = best["uid"] in ((w or {}).get("uids") or [])
-                    except Exception:
-                        pass
-
-                if not clicked:
-                    current_cid["v"] = -1
-                    continue   # this candidate is unclickable; try the next one
-
-                # --- wait for the beacon, then close the window ---
-                await asyncio.sleep(1.0)
-                try:
-                    early = await page.evaluate(PEEK_TRACKING_JS)
+                            if (!inNav) return true;
+                            n = e;
+                            while (n && n !== document.body) {
+                                const id = (n.id || '').toLowerCase();
+                                const cls = (typeof n.className === 'string' ? n.className : '').toLowerCase();
+                                if (/cookie|consent|onetrust|optanon|privacy/.test(id + ' ' + cls)) return true;
+                                n = n.parentElement;
+                            }
+                            return false;
+                        }"""):
+                            continue
+                        await el_o.click(force=True, timeout=800, no_wait_after=True)
+                        await asyncio.sleep(0.45)
+                        _absorb(await page.evaluate(DISCOVER_CLICKABLES_JS))
                 except Exception:
-                    early = []
-                expect = bool(early)
+                    pass
+            try:
+                await page.evaluate(EXPOSE_HIDDEN_JS)
+                await asyncio.sleep(0.4)
+                _absorb(await page.evaluate(DISCOVER_CLICKABLES_JS))
+            except Exception:
+                pass
 
-                # Has the property under test answered THIS click yet? The
-                # row's own event ends the wait, and so does any hit carrying
-                # this element's link identity — the site has answered, only
-                # with a different event name, and nothing more is coming.
-                want_event = _norm_str(case["expected_event"])
-                want_text = _norm_str(best.get("text") or "")
-                want_href = best.get("href") or ""
+            try:
+                await page.evaluate(CLOSE_CONSENT_UI_JS)
+            except Exception:
+                pass
+            try:
+                await page.evaluate(BLOCK_NAVIGATION_JS)
+                await page.evaluate(INSTRUMENT_TRACKING_JS)
+                await page.evaluate(HARVEST_TRACKING_JS)
+            except Exception:
+                pass
 
-                def _is_this_click(ev):
-                    """Does this hit carry the clicked element's own identity?
+            # Whole-page text, used to tell "this content is gone from the site"
+            # apart from "the control is here but did not match this row".
+            try:
+                page_text = _norm_str(await page.evaluate("() => document.body.innerText"))
+            except Exception:
+                page_text = ""
 
-                    A site that queues its events flushes other controls'
-                    clicks into the same batch, so arriving inside the window
-                    proves nothing on its own.
-                    """
-                    prm = ev.get("params") or {}
-                    lt = _norm_str(prm.get("link_text", ""))
-                    if lt and want_text and lt == want_text:
-                        return True
-                    lu = str(prm.get("link_url", "") or "")
-                    return bool(lu and want_href
-                                and (_url_keys(lu, page_url) & _url_keys(want_href, page_url)))
+            # The menu-expansion sweep above found things that are not visible in
+            # the page's resting state; keep that as a fallback pool.
+            base_elements = list(discovered.values())
+            elements = base_elements
+            sys.stdout.write(f"[SDR]   {len(base_elements)} clickable elements available for matching\n")
+            sys.stdout.flush()
 
-                def _click_answered():
-                    for r in all_requests[bookmark:]:
-                        if '/g/collect' not in r["url"]:
-                            continue
-                        for ev in parse_ga4_event(r["url"], r["post"]):
-                            # A second property answering is not this one
-                            # answering: judge only the property under test,
-                            # or the window shuts in the gap between the two.
-                            if (ga4_id and ga4_mode != "any"
-                                    and ev.get("measurement_id") != ga4_id):
-                                continue
-                            if _norm_str(ev.get("event")) == want_event or _is_this_click(ev):
-                                return True
-                    return False
+            async def _reset_page():
+                """Open the page again in a fresh session, and rebuild the list.
 
-                # A site that tags to two GA4 properties does not always send both
-                # hits together — one can arrive seconds after the other. A pure
-                # "quiet for 1.2s" rule closes the window in the gap between them
-                # and then reports the event as missing from the property that had
-                # not answered yet. So when an event is expected, hold the window
-                # open for a minimum period regardless of quiet, and only let the
-                # quiet detector extend past that.
-                #
-                # Quiet is no proof that nothing is coming, either. A site that
-                # queues its click events and flushes them in a batch answers
-                # seconds later with the line silent in between, so while this
-                # click is unanswered the window stays open to the queued-beacon
-                # cap instead of closing on silence.
-                started = time.time()
-                min_wait = SDR_MIN_BEACON_WAIT if expect else 0.8
-                deadline = started + (SDR_BEACON_MAX_WAIT if expect
-                                      else SDR_QUEUED_BEACON_WAIT)
-                last_n, last_change = len(all_requests), time.time()
-                quiet = 2.0 if expect else 0.8
-                while time.time() < deadline:
-                    await asyncio.sleep(0.25)
-                    if _click_answered():
-                        break
-                    if len(all_requests) != last_n:
-                        last_n, last_change = len(all_requests), time.time()
-                        continue
-                    if time.time() - started < min_wait:
-                        continue
-                    if expect and time.time() - last_change >= quiet:
-                        break
-                current_cid["v"] = -1
+                Needed between candidate attempts for one SDR row. The first click
+                can open a form, switch a tab or expand a panel, and the second
+                candidate then gets clicked in a page state that never occurs for
+                a real user — which is how the hero "Find a Provider" kept being
+                reported for the row that means the promo one further down.
 
-                # A click that produced nothing at all, made by dispatching on
-                # the node rather than through the browser's input pipeline,
-                # is usually not a real "nothing" — tag managers hang their
-                # link triggers off trusted events, so an untrusted click runs
-                # GA4's own auto-events and none of the site's. Scroll it to
-                # the middle of the viewport, where nothing sticky overlaps,
-                # and try once more for real before believing the result.
-                def _fired_expected():
-                    want = _norm_str(case["expected_event"])
-                    for r in all_requests[bookmark:]:
-                        if '/g/collect' not in r["url"]:
-                            continue
-                        for ev in parse_ga4_event(r["url"], r["post"]):
-                            if _norm_str(ev.get("event")) == want:
-                                return True
-                    return False
-
-                if (not _fired_expected()
-                        and click_method and 'cdp-click' not in click_method):
+                A new context, not a reload: this site binds its own click tags
+                only on a session's first page load, so everything tested after a
+                reload lost site_link and exit_link and read as untagged.
+                """
+                try:
+                    await _new_session()
+                    await _sdr_goto(page, page_url)
+                    await _sdr_try_login(page, auth_user, auth_pass)
+                    await asyncio.sleep(2.0)
+                    await accept_cookies(page)
                     try:
-                        await loc_el.evaluate(
-                            "e => e.scrollIntoView({block: 'center', inline: 'center'})")
-                        await asyncio.sleep(0.5)
-                        retry_hit = await loc_el.evaluate(PIERCE_OVERLAY_JS)
-                        if retry_hit and retry_hit.get("ok"):
-                            for t in ("mouseMoved", "mousePressed", "mouseReleased"):
-                                args = {"type": t, "x": retry_hit["x"], "y": retry_hit["y"]}
-                                if t != "mouseMoved":
-                                    args.update({"button": "left", "clickCount": 1})
-                                await cdp.send("Input.dispatchMouseEvent", args)
-                                if t == "mousePressed":
-                                    await asyncio.sleep(0.05)
-                            click_method += "+cdp-retry"
-                            await asyncio.sleep(SDR_MIN_BEACON_WAIT)
+                        await page.wait_for_load_state("networkidle", timeout=12000)
+                    except Exception:
+                        pass
+                    await page.evaluate("""async () => {
+                        await new Promise((resolve) => {
+                            let total = 0;
+                            const timer = setInterval(() => {
+                                window.scrollBy(0, 600); total += 600;
+                                if (total >= document.body.scrollHeight || total > 25000) {
+                                    clearInterval(timer); resolve();
+                                }
+                            }, 60);
+                        });
+                        window.scrollTo(0, 0);
+                    }""")
+                    await asyncio.sleep(1.2)
+                    await page.evaluate(BLOCK_NAVIGATION_JS)
+                    await page.evaluate(EXPOSE_HIDDEN_JS)
+                    await page.evaluate(CLOSE_CONSENT_UI_JS)
+                    await page.evaluate(INSTRUMENT_TRACKING_JS)
+                    await page.evaluate(HARVEST_TRACKING_JS)
+                    await asyncio.sleep(0.4)
+                    batch = await page.evaluate(DISCOVER_CLICKABLES_JS)
+                    return [b for b in (batch or []) if b.get("uid")]
+                except Exception:
+                    return []
+
+            async def _fresh_elements():
+                """Re-scan (and re-stamp) the page right before a click.
+
+                These pages re-render after every interaction — an accordion that
+                read "Expand: X" becomes "Collapse: X", React swaps nodes, and the
+                data-tvuid stamped minutes ago goes with them. Matching against a
+                list captured once at page load quietly drifts onto stale or wrong
+                elements, so the list is refreshed per row.
+                """
+                try:
+                    batch = await page.evaluate(DISCOVER_CLICKABLES_JS)
+                    return [b for b in (batch or []) if b.get("uid")]
+                except Exception:
+                    return []
+
+            # Everything the SDR rows on this page end up clicking, so the sweep
+            # afterwards can tell specified from unspecified.
+            tested_keys = set()
+
+            # Set when a row leaves the page in another state — a row that names a
+            # toggle collapses the panel it tested. Revealing again is itself a
+            # burst of tracked clicks on some sites, so it is done when something
+            # actually changed rather than before every row.
+            state_dirty = False
+
+            for ci, case in enumerate(page_cases):
+                label = (case.get("button_name") or case.get("link_text") or "")[:34]
+                # The same for a single row: a detached node or a destroyed
+                # execution context is no reason to abandon the rows after it.
+                try:
+
+                    # Not every SDR row describes a click. Page-load, history-change
+                    # and page-view rows have no button to press, and consent-banner
+                    # rows are deliberately out of scope for the audit. Calling those
+                    # "Fail — element not found" would be wrong: nothing was tested.
+                    # A row can name an event and still name nothing to click. Report
+                    # it as untested rather than dropping it from the sheet entirely.
+                    if not case.get("identifiable", True):
+                        _record(case, "SKIPPED",
+                                "Row names no control — it has no Link/Button Name, Link Text "
+                                "or Link URL to find on the page")
+                        sys.stdout.write(f"[SDR]   [{ci+1}/{len(page_cases)}] \"{label}\" -> NO TARGET (skipped)\n")
+                        sys.stdout.flush()
+                        continue
+
+                    _ct = (case.get("click_type") or "").lower()
+                    _nm = (case.get("button_name") or "").lower()
+                    _blob = _ct + " " + _nm
+                    if any(k in _blob for k in ("page load", "page view", "pageview",
+                                                "history change", "scroll", "page_load",
+                                                "timer", "impression")):
+                        _record(case, "SKIPPED",
+                                f"Not a click test — SDR marks this as '{case.get('click_type') or case.get('button_name')}'")
+                        sys.stdout.write(f"[SDR]   [{ci+1}/{len(page_cases)}] \"{label}\" -> NOT A CLICK (skipped)\n")
+                        sys.stdout.flush()
+                        continue
+                    # Consent links ("Cookie Settings", "Your Privacy Choices") used to
+                    # be refused here. They are ordinary tracked links and the sheet
+                    # expects them to fire, so they are tested like any other row; the
+                    # panel they open is dismissed afterwards so it cannot cover the
+                    # rows that follow.
+
+                    # --- locate the element this SDR row is about ---
+                    # Two passes. If ANY element's label agrees with the row's name,
+                    # only those are considered; a link URL on its own is too weak to
+                    # pick between rows that all point at the same destination. Only
+                    # when nothing matches by label (icon buttons, logos, image links)
+                    # does a URL-only match get to win.
+                    # Match against the page as it is NOW, not as it was before the
+                    # previous row's click re-rendered it.
+                    # The row before may have left the page in another state: a row
+                    # that names a toggle collapses the panel it just tested, and
+                    # everything inside that panel then stops existing for the rows
+                    # that follow — which is how the ISI phone number went missing and
+                    # its row landed on the footer's phone number instead.
+                    if state_dirty:
+                        # The row before moved something that stays moved: a carousel
+                        # advanced, a card turned over, a panel collapsed. Re-revealing
+                        # does not undo any of that, and the rows after it were being
+                        # judged on a page arranged by the audit rather than the one a
+                        # visitor meets. Start this row from a page that has just
+                        # loaded instead.
+                        refreshed = await _reset_page()
+                        if refreshed:
+                            base_elements = refreshed
+                        state_dirty = False
+                    fresh = await _fresh_elements()
+                    elements = fresh or base_elements
+
+                    def _score_all(cands):
+                        out = []
+                        for e in cands:
+                            sc, tsc, nsc = _sdr_score_element(case, e, page_url)
+                            if sc > 0:
+                                out.append((sc, tsc, nsc, e))
+                        return out
+
+                    want_region = _sdr_region(case)
+
+                    def _pick_best(cands):
+                        # When the sheet pins the row to a region, a same-named control
+                        # in a different region is simply not what the row is about.
+                        # The Skinvive logo sits in both the header and the footer with
+                        # identical text and link; without this the header one wins
+                        # every time and the footer row is judged against it.
+                        # ...but only when that region actually holds something that
+                        # answers to the row's name. A Location like
+                        # "header - more from allergan aesthetics" describes a menu
+                        # whose links the page renders in the body; binding on the word
+                        # "header" alone would throw the real links away and report the
+                        # row as missing.
+                        if want_region:
+                            in_region = [x for x in cands
+                                         if _sdr_el_in_region(x[3], want_region) and x[2] > 0]
+                            if in_region:
+                                cands = in_region
+                        # Only a STRONG label match counts as agreement — exact, a
+                        # substring, or near-total word overlap. Anything weaker is
+                        # coincidence: "Expand All" shares "all" with "View All FAQs",
+                        # and "Botox Logo" shares "botox" with "About BOTOX Cosmetic".
+                        # Promoting those into the tier would let a coincidental word
+                        # beat the element the row's link URL actually points at.
+                        by_name = [x for x in cands if x[2] >= 8]
+                        by_text = [x for x in cands if x[1] >= 8]
+                        pool = by_name or by_text or cands
+                        b, bs = None, 0
+                        for sc, tsc, nsc, e in pool:
+                            if sc > bs:
+                                b, bs = e, sc
+                        return b, bs
+
+                    def _ordered(cands):
+                        """Best-first, but only within the tier that actually agrees."""
+                        reg = _sdr_region(case)
+                        if reg:
+                            in_reg = [x for x in cands
+                                      if _sdr_el_in_region(x[3], reg) and x[2] > 0]
+                            if in_reg:
+                                cands = in_reg
+                        by_name = [x for x in cands if x[2] >= 8]
+                        by_text = [x for x in cands if x[1] >= 8]
+                        pool = by_name or by_text or cands
+                        return [e for _s, _t, _n, e in sorted(pool, key=lambda x: -x[0])]
+
+                    scored_now = _score_all(elements)
+                    best, best_score = _pick_best(scored_now)
+                    candidates = _ordered(scored_now)
+                    # Hidden targets (collapsed sub-menu links) only exist in the pool
+                    # captured while the menus were forced open.
+                    if (best is None or best_score < 4) and elements is not base_elements:
+                        alt = _score_all(base_elements)
+                        b2, bs2 = _pick_best(alt)
+                        if bs2 > best_score:
+                            best, best_score = b2, bs2
+                            candidates = _ordered(alt)
+                    # A toggle the row names by state — "… - See more" — is gone from
+                    # the page once the reveal pass has flipped it to "See Less", and
+                    # the row then gets judged on whatever else scored closest. Put the
+                    # toggle back into the state the row names and look again.
+                    toggled = False
+                    _want_state, _other_state = _sdr_toggle_state(case.get("button_name") or "")
+                    if _want_state:
+                        # Testing a toggle means clicking it, which leaves the panel in
+                        # the other state for whatever row comes next.
+                        state_dirty = True
+                    if (_want_state
+                            and not any(_want_state in _norm_str(e.get("text")) for e in elements)):
+                        _flip = next((e for e in elements
+                                      if _norm_str(e.get("text")) == _other_state), None)
+                        if _flip is not None:
+                            try:
+                                _fl = page.locator(f'[data-tvuid="{_flip["uid"]}"]').first
+                                if await _fl.count() > 0:
+                                    await _fl.click(timeout=2500)
+                                    await asyncio.sleep(0.9)
+                                    # Flipping the toggle is itself a tracked click on
+                                    # this site, and its beacon is queued like any
+                                    # other. Let it go out before the row opens its own
+                                    # window, or the row is judged on the audit's
+                                    # housekeeping click.
+                                    # Flipping is itself a tracked click here, and the
+                                    # site labels a toggle's event with the state it
+                                    # lands on — so the flip's beacon looks exactly
+                                    # like the one this row is waiting for. Hold until
+                                    # that beacon has gone out (a click report, not the
+                                    # scroll and compliance hits that ride along), so
+                                    # the row's own window starts clean.
+                                    _flip_until = time.time() + SDR_QUEUED_BEACON_WAIT
+                                    _flip_from = len(all_requests)
+                                    while time.time() < _flip_until:
+                                        await asyncio.sleep(0.25)
+                                        if any(_sdr_is_click_event(ev.get("event"))
+                                               for r in all_requests[_flip_from:]
+                                               if '/g/collect' in r["url"]
+                                               for ev in parse_ga4_event(r["url"], r["post"])):
+                                            break
+                                    await asyncio.sleep(1.0)
+                                    toggled = True
+                                    state_dirty = True
+                                    elements = await _fresh_elements()
+                                    scored_now = _score_all(elements)
+                                    best, best_score = _pick_best(scored_now)
+                                    candidates = _ordered(scored_now)
+                                    sys.stdout.write(
+                                        f"[SDR]   put '{_other_state}' back to '{_want_state}'"
+                                        f" so this row's control exists\n")
+                                    sys.stdout.flush()
+                            except Exception:
+                                pass
+
+                    if best is None or best_score < 4:
+                        # Distinguish "this content is no longer on the page" from
+                        # "the control is there but could not be matched". The first
+                        # means the SDR has drifted from the live site and the row
+                        # needs rewriting; the second is a matching problem. Guessing
+                        # between them wastes the reader's time.
+                        detail = ""
+                        probe = (_sdr_location_detail(case) or case.get("button_name") or "").strip()
+                        if probe and page_text:
+                            if _norm_str(probe) and _norm_str(probe) not in page_text:
+                                detail = (f" — the text '{probe}' does not appear anywhere on this page,"
+                                          f" so this content looks to have been removed or moved since"
+                                          f" the SDR was written")
+                            else:
+                                detail = (f" — '{probe}' does appear on the page, so the control exists"
+                                          f" but could not be matched to this row")
+                        _record(case, "FAIL",
+                                f"Element not found on page (looked for name '{case.get('button_name')}'"
+                                f"{', url ' + case['link_url'] if case.get('link_url') else ''}){detail}")
+                        sys.stdout.write(f"[SDR]   [{ci+1}/{len(page_cases)}] \"{label}\" -> NOT FOUND\n")
+                        sys.stdout.flush()
+                        continue
+
+                    # A row is often ambiguous: several controls share a name and the
+                    # SDR tells them apart only by Location ("footer_promo", "isi
+                    # banner"). Guessing once and reporting the result gives confident
+                    # but wrong data — a header link judged against a footer row.
+                    # Instead, try the best candidates in turn and keep whichever one
+                    # actually satisfies the row. The first clean pass wins; otherwise
+                    # the closest fit is reported, so the reasons describe the element
+                    # the row most plausibly meant.
+                    attempts = []
+                    for _cand_i, _cand_meta in enumerate(candidates[:SDR_MAX_CANDIDATES]):
+                        best = _cand_meta
+                        if _cand_i > 0:
+                            # Start this attempt from a page in its resting state, then
+                            # find the same control again by fingerprint — the uid it
+                            # carried belongs to the previous, now-discarded scan.
+                            refreshed = await _reset_page()
+                            want_fp = _sdr_element_fp(_cand_meta)
+                            again = next((e for e in refreshed
+                                          if _sdr_element_fp(e) == want_fp), None)
+                            if again is None:
+                                continue
+                            best = again
+                        loc_el = None
+                        try:
+                            cand = page.locator(f'[data-tvuid="{best["uid"]}"]')
+                            if await cand.count() > 0:
+                                loc_el = cand.first
+                        except Exception:
+                            pass
+                        if loc_el is None:
+                            continue   # stale handle; try the next candidate
+
+                        # --- make it visible / reachable ---
+                        try:
+                            if not await loc_el.is_visible(timeout=400):
+                                await page.evaluate(EXPOSE_HIDDEN_JS)
+                                await asyncio.sleep(0.35)
+                            if not await loc_el.is_visible(timeout=300):
+                                # Still hidden: it sits inside something collapsed —
+                                # an ISI tray, an accordion, a closed sub-menu. Open
+                                # the ancestors that own it. Without this the click
+                                # lands on a node the page is not showing, no handler
+                                # runs, and the row is judged on whatever the next
+                                # candidate happens to fire.
+                                await loc_el.evaluate("""e => {
+                                    let node = e;
+                                    const toOpen = [];
+                                    while (node && node !== document.body) {
+                                        node = node.parentElement;
+                                        if (!node) break;
+                                        const expanded = node.getAttribute('aria-expanded');
+                                        const hasPopup = node.getAttribute('aria-haspopup');
+                                        const cls = (typeof node.className === 'string' ? node.className : '').toLowerCase();
+                                        if (expanded === 'false' || hasPopup
+                                                || /isi|accordion|collapse|drawer|tray/.test(cls)) {
+                                            toOpen.unshift(node);
+                                        }
+                                    }
+                                    for (const p of toOpen) {
+                                        const trig = p.querySelector(
+                                            ':scope > button, :scope > a, :scope > [role="button"], button');
+                                        const t = trig || p;
+                                        try {
+                                            t.dispatchEvent(new MouseEvent('mouseenter', {bubbles: true}));
+                                            t.click();
+                                        } catch (err) {}
+                                    }
+                                }""")
+                                await asyncio.sleep(0.6)
+                        except Exception:
+                            pass
+
+
+                        # Clear any consent panel before EVERY click, not only when a
+                        # hit-test has already failed. OneTrust's preference centre
+                        # lays a full-page dark filter over everything, and Playwright
+                        # reports exactly that: "onetrust-pc-dark-filter ... intercepts
+                        # pointer events". While it is up, no real click can land, so
+                        # the audit falls back to dispatching on the node — which the
+                        # tag manager's link triggers ignore, and the row is recorded
+                        # as firing nothing. Testing the consent links themselves
+                        # makes this panel appear far more often, so it is closed on
+                        # the way in to every row.
+                        try:
+                            await page.evaluate(CLOSE_CONSENT_UI_JS)
+                        except Exception:
+                            pass
+                        # Put the element in the MIDDLE of the viewport, not merely
+                        # somewhere in it. Sticky headers and pinned ISI banners live
+                        # at the top and bottom edges, and "scroll into view" happily
+                        # leaves an element underneath one of them — Playwright's own
+                        # words on this page: "aaaem-isi-banner subtree intercepts
+                        # pointer events". The centre is the one band nothing pins
+                        # itself to.
+                        try:
+                            await loc_el.scroll_into_view_if_needed(timeout=2500)
+                            # scrollIntoView scrolls the nearest scrollable ancestor,
+                            # which for content inside an ISI tray is that tray and not
+                            # the window — the element ends up perfectly centred inside
+                            # a box that is itself off-screen, and elementFromPoint at
+                            # its centre returns null. Move the window itself until the
+                            # element really is in the middle of the viewport, away
+                            # from the sticky bars pinned to the top and bottom edges.
+                            await loc_el.evaluate("""e => {
+                                e.scrollIntoView({block: 'center', inline: 'center'});
+                                for (let i = 0; i < 3; i++) {
+                                    const r = e.getBoundingClientRect();
+                                    const mid = r.top + r.height / 2;
+                                    if (mid > innerHeight * 0.3 && mid < innerHeight * 0.7) break;
+                                    window.scrollBy(0, mid - innerHeight / 2);
+                                }
+                            }""")
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.6)
+
+                        # Only a carousel's current slide can be clicked. The row names
+                        # a card — "meet the artisan - Baggu Bag" — that may be several
+                        # slides along, and clicking it where it sits lands on whatever
+                        # card is showing instead. This is the last thing done before
+                        # the click: the vertical scrolling above moves the strip back
+                        # if it runs afterwards.
+                        try:
+                            _rev = await loc_el.evaluate(CAROUSEL_REVEAL_JS)
+                            if _rev and _rev.get("inCarousel"):
+                                # Whatever this row does to the carousel outlives it.
+                                state_dirty = True
+                            if _rev and _rev.get("tries"):
+                                sys.stdout.write(
+                                    "[SDR]   advanced the carousel %d slide(s) to reach this row's card\n"
+                                    % _rev["tries"])
+                                sys.stdout.flush()
+                        except Exception:
+                            pass
+
+                        # --- drain, then open this case's capture window ---
+                        try:
+                            await page.evaluate(HARVEST_TRACKING_JS)
+                            await page.evaluate(READ_CLEAR_WITNESS_JS)
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.15)
+                        bookmark = len(all_requests)
+                        current_cid["v"] = ci
+
+                        hit = None
+                        try:
+                            hit = await loc_el.evaluate("""(e) => {
+                                const rectOf = (n) => {
+                                    let q = n.getBoundingClientRect();
+                                    if (q.width > 2 && q.height > 2) return q;
+                                    for (const c of n.getClientRects()) {
+                                        if (c.width > 2 && c.height > 2) return c;
+                                    }
+                                    for (const k of n.children) {
+                                        const kr = k.getBoundingClientRect();
+                                        if (kr.width > 2 && kr.height > 2) return kr;
+                                    }
+                                    return q;
+                                };
+                                const r = rectOf(e);
+                                if (!r.width || !r.height) return {ok: false, reason: 'no-box'};
+                                const c = [[r.x + r.width/2, r.y + r.height/2],
+                                           [r.x + r.width*0.25, r.y + r.height/2],
+                                           [r.x + r.width*0.75, r.y + r.height/2]];
+                                for (const [x, y] of c) {
+                                    if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) continue;
+                                    const t = document.elementFromPoint(x, y);
+                                    if (t && (t === e || e.contains(t) || t.contains(e))) return {ok: true, x, y};
+                                }
+                                const t0 = document.elementFromPoint(r.x + r.width/2, r.y + r.height/2);
+                                return {ok: false,
+                                        blocker: t0 ? (t0.tagName + '.' + String(t0.className || '').slice(0,44)) : 'null'};
+                            }""")
+                        except Exception:
+                            pass
+                        el_res_blocked = ((hit or {}).get("blocker")
+                                          or ("ok" if (hit or {}).get("ok") else "?"))
+                        # A control with no box at all is not broken — some only
+                        # materialise at a certain scroll position. The back-to-top
+                        # arrow is display:none until the page has moved, so at the
+                        # top of the page it measures zero and cannot be clicked.
+                        # Move down the page and look again before giving up on it.
+                        if hit and not hit.get("ok") and hit.get("reason") == "no-box":
+                            # A control with no box is not necessarily absent. Two
+                            # different situations produce it, and both are ordinary:
+                            # the navigation is collapsed behind a menu button (every
+                            # nav link then measures zero), or the control only
+                            # materialises once the page has been scrolled. Try
+                            # opening the menu first, then moving down the page.
+                            try:
+                                await page.evaluate(EXPOSE_HIDDEN_JS)
+                                await page.evaluate("""() => {
+                                    const sels = [
+                                        'button[aria-label*="menu" i]', 'button[aria-label*="navigation" i]',
+                                        'button[class*="hamburger" i]', 'button[class*="menu-toggle" i]',
+                                        'button[class*="nav-toggle" i]', 'button[class*="navbar-toggle" i]',
+                                        '[aria-haspopup="true"]', 'button[aria-expanded="false"]',
+                                        '[class*="menu-icon" i]', '[class*="burger" i]'];
+                                    for (const sel of sels) {
+                                        for (const n of document.querySelectorAll(sel)) {
+                                            const r = n.getBoundingClientRect();
+                                            if (r.width < 3 || r.height < 3) continue;
+                                            const blob = ((n.id || '') + ' ' +
+                                                (typeof n.className === 'string' ? n.className : '')).toLowerCase();
+                                            if (/cookie|consent|onetrust|optanon|privacy/.test(blob)) continue;
+                                            try { n.click(); } catch (e) {}
+                                        }
+                                    }
+                                }""")
+                                await asyncio.sleep(0.9)
+                                hit = await loc_el.evaluate(PIERCE_OVERLAY_JS)
+                            except Exception:
+                                pass
+                            for depth in (900, 2000, 4000):
+                                if hit and hit.get("ok"):
+                                    break
+                                try:
+                                    await page.evaluate("window.scrollTo(0, %d)" % depth)
+                                    await asyncio.sleep(0.7)
+                                    hit = await loc_el.evaluate(PIERCE_OVERLAY_JS)
+                                except Exception:
+                                    break
+                            el_res_blocked = ((hit or {}).get("reason")
+                                              or ("ok" if (hit or {}).get("ok") else "?"))
+
+                        # Nothing at all at the element's centre means it is not
+                        # really on screen, however "visible" it reports as — the ISI
+                        # links sit inside a tray that is scrolled or collapsed, so
+                        # their rect lands outside the viewport entirely. Opening the
+                        # tray puts them where a person would see them.
+                        if hit and not hit.get("ok") and str(hit.get("blocker")) in ("null", "None", ""):
+                            try:
+                                await loc_el.evaluate("""e => {
+                                    let n = e;
+                                    while (n && n !== document.body) {
+                                        const cls = (typeof n.className === 'string' ? n.className : '').toLowerCase();
+                                        const id = (n.id || '').toLowerCase();
+                                        if (/isi|accordion|collapse|drawer|tray|expand/.test(cls + ' ' + id)) {
+                                            const t = n.querySelector('button, [role="button"]');
+                                            if (t) { try { t.click(); } catch (err) {} }
+                                        }
+                                        n = n.parentElement;
+                                    }
+                                }""")
+                                await asyncio.sleep(0.8)
+                                await loc_el.evaluate("""e => {
+                                    e.scrollIntoView({block: 'center', inline: 'center'});
+                                    const r = e.getBoundingClientRect();
+                                    const mid = r.top + r.height / 2;
+                                    if (mid < 0 || mid > innerHeight) window.scrollBy(0, mid - innerHeight / 2);
+                                }""")
+                                await asyncio.sleep(0.5)
+                                hit = await loc_el.evaluate(PIERCE_OVERLAY_JS)
+                                el_res_blocked = ((hit or {}).get("reason")
+                                                  or ("ok" if (hit or {}).get("ok") else "?"))
+                            except Exception:
+                                pass
+
+                        pierced = False
+                        if not (hit and hit.get("ok")):
+                            try:
+                                await page.evaluate(CLOSE_CONSENT_UI_JS)
+                                await page.keyboard.press("Escape")
+                                await asyncio.sleep(0.2)
+                                hit = await loc_el.evaluate(PIERCE_OVERLAY_JS)
+                                pierced = True
+                            except Exception:
+                                pass
+
+                        # The control is open and reachable at this instant; once it
+                        # is clicked the menu holding it usually closes and there is
+                        # nothing left to point at. So the picture is taken now.
+                        shot_click = await _sdr_capture_click_shot(
+                            page, SDR_SHOT_DIR, case["excel_row"], len(attempts) + 1,
+                            best.get("uid"))
+
+                        clicked, click_method = False, ""
+                        if hit and hit.get("ok"):
+                            try:
+                                for t in ("mouseMoved", "mousePressed", "mouseReleased"):
+                                    args = {"type": t, "x": hit["x"], "y": hit["y"]}
+                                    if t != "mouseMoved":
+                                        args.update({"button": "left", "clickCount": 1})
+                                    await cdp.send("Input.dispatchMouseEvent", args)
+                                    if t == "mousePressed":
+                                        await asyncio.sleep(0.05)
+                                clicked, click_method = True, "cdp-click"
+                            except Exception:
+                                pass
+                        if not clicked:
+                            try:
+                                await loc_el.evaluate("e => e.click()")
+                                clicked, click_method = True, "js-click"
+                            except Exception:
+                                pass
+                        if pierced:
+                            try:
+                                await page.evaluate(RESTORE_OVERLAY_JS)
+                            except Exception:
+                                pass
+
+                        verified = False
+                        if clicked:
+                            await asyncio.sleep(0.25)
+                            try:
+                                w = await page.evaluate(READ_CLEAR_WITNESS_JS)
+                                verified = best["uid"] in ((w or {}).get("uids") or [])
+                            except Exception:
+                                pass
+
+                        if not clicked:
+                            current_cid["v"] = -1
+                            continue   # this candidate is unclickable; try the next one
+
+                        # --- wait for the beacon, then close the window ---
+                        await asyncio.sleep(1.0)
+                        try:
+                            early = await page.evaluate(PEEK_TRACKING_JS)
+                        except Exception:
+                            early = []
+                        expect = bool(early)
+
+                        # Has the property under test answered THIS click yet? The
+                        # row's own event ends the wait, and so does any hit carrying
+                        # this element's link identity — the site has answered, only
+                        # with a different event name, and nothing more is coming.
+                        want_event = _norm_str(case["expected_event"])
+                        want_text = _norm_str(best.get("text") or "")
+                        want_href = best.get("href") or ""
+
+                        def _is_this_click(ev):
+                            """Does this hit carry the clicked element's own identity?
+
+                            A site that queues its events flushes other controls'
+                            clicks into the same batch, so arriving inside the window
+                            proves nothing on its own.
+                            """
+                            prm = ev.get("params") or {}
+                            lt = _norm_str(prm.get("link_text", ""))
+                            if lt and want_text and lt == want_text:
+                                return True
+                            lu = str(prm.get("link_url", "") or "")
+                            return bool(lu and want_href
+                                        and (_url_keys(lu, page_url) & _url_keys(want_href, page_url)))
+
+                        def _click_answered():
+                            for r in all_requests[bookmark:]:
+                                if '/g/collect' not in r["url"]:
+                                    continue
+                                for ev in parse_ga4_event(r["url"], r["post"]):
+                                    # A second property answering is not this one
+                                    # answering: judge only the property under test,
+                                    # or the window shuts in the gap between the two.
+                                    if (ga4_id and ga4_mode != "any"
+                                            and ev.get("measurement_id") != ga4_id):
+                                        continue
+                                    if _norm_str(ev.get("event")) == want_event or _is_this_click(ev):
+                                        return True
+                            return False
+
+                        # A site that tags to two GA4 properties does not always send both
+                        # hits together — one can arrive seconds after the other. A pure
+                        # "quiet for 1.2s" rule closes the window in the gap between them
+                        # and then reports the event as missing from the property that had
+                        # not answered yet. So when an event is expected, hold the window
+                        # open for a minimum period regardless of quiet, and only let the
+                        # quiet detector extend past that.
+                        #
+                        # Quiet is no proof that nothing is coming, either. A site that
+                        # queues its click events and flushes them in a batch answers
+                        # seconds later with the line silent in between, so while this
+                        # click is unanswered the window stays open to the queued-beacon
+                        # cap instead of closing on silence.
+                        started = time.time()
+                        min_wait = SDR_MIN_BEACON_WAIT if expect else 0.8
+                        deadline = started + (SDR_BEACON_MAX_WAIT if expect
+                                              else SDR_QUEUED_BEACON_WAIT)
+                        last_n, last_change = len(all_requests), time.time()
+                        quiet = 2.0 if expect else 0.8
+                        while time.time() < deadline:
+                            await asyncio.sleep(0.25)
+                            if _click_answered():
+                                break
+                            if len(all_requests) != last_n:
+                                last_n, last_change = len(all_requests), time.time()
+                                continue
+                            if time.time() - started < min_wait:
+                                continue
+                            if expect and time.time() - last_change >= quiet:
+                                break
+                        current_cid["v"] = -1
+
+                        # A click that produced nothing at all, made by dispatching on
+                        # the node rather than through the browser's input pipeline,
+                        # is usually not a real "nothing" — tag managers hang their
+                        # link triggers off trusted events, so an untrusted click runs
+                        # GA4's own auto-events and none of the site's. Scroll it to
+                        # the middle of the viewport, where nothing sticky overlaps,
+                        # and try once more for real before believing the result.
+                        def _fired_expected():
+                            want = _norm_str(case["expected_event"])
+                            for r in all_requests[bookmark:]:
+                                if '/g/collect' not in r["url"]:
+                                    continue
+                                for ev in parse_ga4_event(r["url"], r["post"]):
+                                    if _norm_str(ev.get("event")) == want:
+                                        return True
+                            return False
+
+                        if (not _fired_expected()
+                                and click_method and 'cdp-click' not in click_method):
+                            try:
+                                await loc_el.evaluate(
+                                    "e => e.scrollIntoView({block: 'center', inline: 'center'})")
+                                await asyncio.sleep(0.5)
+                                retry_hit = await loc_el.evaluate(PIERCE_OVERLAY_JS)
+                                if retry_hit and retry_hit.get("ok"):
+                                    for t in ("mouseMoved", "mousePressed", "mouseReleased"):
+                                        args = {"type": t, "x": retry_hit["x"], "y": retry_hit["y"]}
+                                        if t != "mouseMoved":
+                                            args.update({"button": "left", "clickCount": 1})
+                                        await cdp.send("Input.dispatchMouseEvent", args)
+                                        if t == "mousePressed":
+                                            await asyncio.sleep(0.05)
+                                    click_method += "+cdp-retry"
+                                    await asyncio.sleep(SDR_MIN_BEACON_WAIT)
+                                try:
+                                    await page.evaluate(RESTORE_OVERLAY_JS)
+                                except Exception:
+                                    pass
+                            except Exception:
+                                pass
+
+                        window_reqs = all_requests[bookmark:]
+                        try:
+                            api_caps = await page.evaluate(HARVEST_TRACKING_JS)
+                        except Exception:
+                            api_caps = []
+
+                        # --- collect what actually fired ---
+                        net_events = []
+                        for _ri, req in enumerate(window_reqs):
+                            ul = req["url"].lower()
+                            if "/g/collect" in ul or (("google-analytics.com" in ul
+                                                       or "analytics.google.com" in ul) and "collect" in ul):
+                                for ev in parse_ga4_event(req["url"], req["post"]):
+                                    if ev.get("event") and not _is_noise_event(ev["event"]):
+                                        # Which hit carried it. Two tags firing for one
+                                        # click travel in the same hit; two separate
+                                        # clicks never do.
+                                        ev["_hit"] = _ri
+                                        net_events.append(ev)
+                                        if ev.get("measurement_id"):
+                                            detected_ids.add(ev["measurement_id"])
+
+                        # Nothing from the page's own JS is used to judge a row —
+                        # only what went over the wire, which is what Omnibug shows.
+                        # Only hits on the selected GA4 property count as evidence.
+                        if ga4_id and ga4_mode != "any":
+                            scoped = [e for e in net_events if e.get("measurement_id") == ga4_id]
+                        else:
+                            scoped = list(net_events)
+
+                        expected_event = case["expected_event"]
+                        cands = [e for e in scoped if _norm_str(e.get("event")) == _norm_str(expected_event)]
+                        # A queued batch can carry another control's click into this
+                        # window. When any candidate carries this element's own link
+                        # identity, the rest belong to something else.
+                        own = [e for e in cands if _is_this_click(e)]
+                        if own:
+                            cands = own
+
+                        reasons, param_diff, notes = [], [], []
+                        matched = None
+                        if cands:
+                            # Several hits can carry the same event name; judge against the
+                            # one that satisfies the most of this row's expectations.
+                            def fit(ev):
+                                return sum(1 for p, v in case["expected_params"].items()
+                                           if _sdr_param_matches(
+                                               p, v, _sdr_actual_value(ev.get("params") or {}, p), page_url))
+                            matched = max(cands, key=fit)
+
+                        if matched is None:
+                            fired = sorted({e.get("event", "") for e in scoped})
+                            other_prop = sorted({e.get("measurement_id", "") for e in net_events
+                                                 if _norm_str(e.get("event")) == _norm_str(expected_event)})
+                            if other_prop:
+                                reasons.append(
+                                    f"'{expected_event}' fired only on {', '.join(other_prop)}"
+                                    f" — not on the selected property {ga4_id}")
+                            else:
+                                reasons.append(
+                                    f"Expected event '{expected_event}' did not fire"
+                                    + (f". Events seen: {', '.join(fired)}" if fired else " (no GA4 event fired)"))
+                            if not verified:
+                                # The click was never seen landing on this element, so
+                                # "did not fire" may be about the wrong control — the
+                                # one the row names may not be on the page in the state
+                                # the audit put it in.
+                                reasons.append(
+                                    f"click not verified on {(best.get('text') or '')[:40]!r}, which was only"
+                                    f" the closest match to {(case.get('button_name') or '')[:50]!r}"
+                                    " — this may be the wrong control rather than a missing tag")
+                        else:
+                            actual_params = matched.get("params") or {}
+                            for pname, pexp in case["expected_params"].items():
+                                pact = _sdr_actual_value(actual_params, pname)
+                                ok = _sdr_param_matches(pname, pexp, pact, page_url)
+                                cosmetic = False
+                                if not ok and _sdr_cosmetic_match(pexp, pact):
+                                    # Same value, written differently. Counts as a pass.
+                                    ok = True
+                                    cosmetic = True
+                                    notes.append(f"{pname}: SDR says '{pexp}', site sends "
+                                                 f"'{_sdr_show(pact)}' (spacing/punctuation only)")
+
+                                if not ok and pexp and (pact is None or str(pact) == ""):
+                                    # The value IS on the hit, under a different name.
+                                    # The sheet names the wrong column; the tagging is
+                                    # right. The team reads it the same way — "link
+                                    # location needs to be updated instead of file
+                                    # location" — and passes the row.
+                                    same = sorted({k.split('.')[-1] for k, v in actual_params.items()
+                                                   if _norm_str(v) == _norm_str(pexp)
+                                                   and k.split('.')[-1] != pname})
+                                    if same:
+                                        ok = True
+                                        cosmetic = True
+                                        notes.append(
+                                            f"{pname}: the hit carries '{pexp}' as "
+                                            f"{', '.join(same)} instead — the value is right, "
+                                            f"the SDR names the wrong parameter")
+
+                                param_diff.append({"param": pname, "expected": pexp,
+                                                   "actual": "" if pact is None else str(pact),
+                                                   "match": ok, "cosmetic": cosmetic})
+                                if not ok:
+                                    if pact is None or str(pact) == "":
+                                        # Exactly what a person reading Omnibug would
+                                        # conclude: the parameter is not on this hit. If it
+                                        # rides on some other hit, say which — that is
+                                        # still visible in Omnibug and is a real clue.
+                                        anywhere = sorted({
+                                            e.get("event", "") for e in net_events
+                                            if _sdr_actual_value(e.get("params") or {}, pname) not in (None, "")
+                                        })
+                                        if anywhere:
+                                            reasons.append(
+                                                f"{pname}: expected '{pexp}' but not sent on this event "
+                                                f"(it is on the {', '.join(anywhere)} hit)")
+                                        else:
+                                            reasons.append(
+                                                f"{pname}: expected '{pexp}' but not present on the GA4 hit")
+                                    else:
+                                        note = ""
+                                        # When the value the site sent matches THIS row's
+                                        # own button name but the SDR's expected value does
+                                        # not, the sheet is almost certainly wrong — these
+                                        # templates are filled by copying a row and the
+                                        # text field gets left behind. Saying so turns an
+                                        # unexplained failure into a one-line sheet fix.
+                                        if pname in ("link_text", "link_url"):
+                                            own = _norm_str(case.get("button_name"))
+                                            def _tk(v):
+                                                return {t for t in re.split(r'[^a-z0-9]+', _norm_str(v)) if len(t) > 2}
+                                            a_t, o_t, e_t = _tk(pact), _tk(own), _tk(pexp)
+                                            if o_t:
+                                                a_fit = len(a_t & o_t) / len(o_t)
+                                                e_fit = len(e_t & o_t) / len(o_t)
+                                                if a_fit >= 0.8 and e_fit < 0.5:
+                                                    note = (" — note: what fired matches this row's own"
+                                                            " Link/Button Name, so the SDR's expected value"
+                                                            " looks copied from another row")
+                                        # A URL that does not match is a failure. Saying
+                                        # that only the host differs points straight at
+                                        # the fix: the sheet was written against another
+                                        # environment and never updated.
+                                        if (pname in ("link_url", "page_location", "file_location")
+                                                and _sdr_url_host_only_diff(pexp, pact)):
+                                            note += (" — only the host differs, so the SDR still points"
+                                                     " at a different environment than the page tested")
+                                        reasons.append(
+                                            f"{pname}: expected '{pexp}' but got "
+                                            f"'{_sdr_show(pact)}'{note}")
+
+                        # Two click reports on one property means the click is counted
+                        # twice — two exit_links, or a site_link and an exit_link
+                        # together. It fails the row even when the expected event
+                        # itself matched, because the extra hit is a real defect in
+                        # what GA4 records. A second property receiving its own single
+                        # click event is dual tagging, not a duplicate.
+                        dup_by_prop = {}
+                        # Only a row decided on ONE click can be judged for double
+                        # counting. A second candidate, or a retry, clicks the same
+                        # control again — its beacon is identical to the first one's
+                        # and a queued flush can land both in one window, which read as
+                        # the site counting a click twice when it was the audit.
+                        single_click = (_cand_i == 0 and not toggled
+                                        and 'cdp-retry' not in (click_method or ''))
+                        for e in scoped if single_click else []:
+                            # Only this element's own hits count. The same batch often
+                            # carries clicks made earlier on other controls, and
+                            # counting those failed a row for someone else's doing.
+                            if _sdr_is_click_event(e.get("event")) and _is_this_click(e):
+                                dup_by_prop.setdefault(
+                                    (e.get("measurement_id", ""), e.get("_hit")), []).append(
+                                    e.get("event", ""))
+                        for (prop, _h), names in sorted(dup_by_prop.items(),
+                                                        key=lambda kv: (str(kv[0][0]), kv[0][1] or 0)):
+                            if len(names) < 2:
+                                continue
+                            counted = {}
+                            for n in names:
+                                counted[n] = counted.get(n, 0) + 1
+                            desc = ", ".join(f"{n} ×{c}" if c > 1 else n
+                                             for n, c in sorted(counted.items()))
+                            reasons.append(
+                                f"Click counted twice on {prop or 'the same GA4 property'}: "
+                                f"{desc} fired on this one click — only one should")
+
+                        status = "PASS" if not reasons else "FAIL"
+                        if status == "PASS" and not verified:
+                            # Everything matched, but we could not prove the click landed on
+                            # this exact element — say so rather than quietly passing it.
+                            notes.append("click could not be verified on this exact element")
+                        # Cosmetic notes ride along with the verdict so a pass still shows
+                        # what differed, without turning it into a failure.
+                        if notes:
+                            prefix = "Passed with notes — " if status == "PASS" else "Also (not counted as failure) — "
+                            reasons.append(prefix + "; ".join(notes))
+
+                        if os.environ.get("TV_DEBUG_CAND"):
+                            sys.stdout.write(
+                                "      CAND[%d] zone=%s hints=%s method=%s blocked=%r -> event=%r params_ok=%d/%d" % (
+                                    _cand_i, best.get('zone'),
+                                    [h for h in (best.get('hints') or [])
+                                     if h in ('isi', 'header', 'footer', 'nav', 'sticky')],
+                                    click_method, el_res_blocked,
+                                    (matched or {}).get('event'),
+                                    sum(1 for d in param_diff if d["match"]), len(param_diff))
+                                + os.linesep)
+                            sys.stdout.flush()
+                        attempts.append({
+                            # Rank by: did the expected event fire, then how many of
+                            # the row's parameters agreed. The candidate that best
+                            # satisfies the row is the control the row meant.
+                            "fit": (1 if matched is not None else 0,
+                                    sum(1 for d in param_diff if d["match"]),
+                                    -len(reasons)),
+                            "status": status, "reasons": list(reasons),
+                            "matched": matched, "param_diff": list(param_diff),
+                            "scoped": list(scoped), "best": best,
+                            "click_method": click_method, "verified": verified,
+                            "shot_click": shot_click,
+                        })
+                        if status == "PASS":
+                            break
+                        # If another candidate is still to be tried, the loop reloads
+                        # the page for it rather than continuing from this click.
+
+                    if not attempts:
+                        _record(case, "FAIL", "Element found but could not be clicked")
+                        sys.stdout.write(f"[SDR]   [{ci+1}/{len(page_cases)}] \"{label}\" -> CLICK FAILED\n")
+                        sys.stdout.flush()
+                        continue
+
+                    pick = max(attempts, key=lambda a: a["fit"])
+                    status = pick["status"]
+                    reasons = pick["reasons"]
+                    matched = pick["matched"]
+                    param_diff = pick["param_diff"]
+                    scoped = pick["scoped"]
+                    best = pick["best"]
+                    click_method = pick["click_method"]
+                    verified = pick["verified"]
+                    shot_click = pick.get("shot_click", "")
+                    if len(attempts) > 1:
+                        reasons.append(f"(tried {len(attempts)} candidate elements; reporting the closest fit)")
+
+                    tested_keys.add(_sweep_key(best))
+                    _record(case, status, "; ".join(reasons), {
+                        "actual_event": (matched or {}).get("event", ""),
+                        "actual_params": (matched or {}).get("params", {}),
+                        "fired_events": sorted({e.get("event", "") for e in scoped}),
+                        "param_diff": param_diff,
+                        "matched_element": best.get("text", "")[:60],
+                        "measurement_id": (matched or {}).get("measurement_id", ""),
+                        "click_method": click_method,
+                        "click_verified": verified,
+                        "shot_click": shot_click,
+                    })
+                    # A page can hold dozens of rows and take ten minutes; waiting for
+                    # the page to end before saving would still lose most of a run
+                    # that dies part-way through one.
+                    if (ci + 1) % 5 == 0:
+                        _flush(partial=True)
+
+                    mark = "PASS" if status == "PASS" else "FAIL"
+                    sys.stdout.write(f"[SDR]   [{ci+1}/{len(page_cases)}] \"{label}\" -> {mark}"
+                                     f"{'' if status == 'PASS' else ' | ' + '; '.join(reasons)[:110]}\n")
+                    sys.stdout.flush()
+
+                    try:
+                        await page.keyboard.press("Escape")
+                    except Exception:
+                        pass
+                    try:
+                        for extra_pg in context.pages:
+                            if extra_pg != page:
+                                await extra_pg.close()
+                    except Exception:
+                        pass
+                    # A click may have escaped the blocker via a JS redirect.
+                    try:
+                        if _norm_url(page.url) != _norm_url(page_url):
+                            await page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
+                            await asyncio.sleep(1.5)
+                            await page.evaluate(BLOCK_NAVIGATION_JS)
+                            await page.evaluate(INSTRUMENT_TRACKING_JS)
+                            await page.evaluate(EXPOSE_HIDDEN_JS)
+                            await asyncio.sleep(0.5)
+                            discovered = {}
+                            _absorb(await page.evaluate(DISCOVER_CLICKABLES_JS))
+                            elements = list(discovered.values())
+                    except Exception:
+                        pass
+                except Exception as _case_err:
+                    if not _already_recorded(case):
+                        _record(case, "SKIPPED",
+                                "Row could not be tested - the browser errored "
+                                "while working on it: " + str(_case_err)[:90])
+                    sys.stdout.write("[SDR]   [%d/%d] %r -> NOT TESTED (%s)%s"
+                                     % (ci + 1, len(page_cases), label,
+                                        str(_case_err)[:70], os.linesep))
+                    sys.stdout.flush()
+                    _flush(partial=True)
+                    if _session_lost(_case_err):
+                        sys.stdout.write("[SDR]   browser session lost - "
+                                         "reopening " + page_url + os.linesep)
+                        sys.stdout.flush()
+                        recovered = await _reset_page()
+                        if recovered:
+                            base_elements = recovered
+                            elements = list(recovered)
+                        state_dirty = False
+
+            # ---- what the SDR never mentioned ----
+            # The SDR says what should be tagged. It cannot say what was left out
+            # of it, and a button that is on the page but not in the sheet is the
+            # gap a manual pass is looking for. So every remaining control is
+            # clicked too, and reported as tagged (with what it sent) or not.
+            def _in_sdr(el):
+                if _sweep_key(el) in tested_keys:
+                    return True
+                if _sdr_vocab_key(el.get("text")) in sdr_vocab:
+                    return True
+                href = str(el.get("href") or "")
+                if href and _sdr_vocab_key(href) in sdr_vocab:
+                    return True
+                # A URL is written a dozen ways; compare the path as well.
+                try:
+                    path = urlparse(href).path.strip("/")
+                    if path and _sdr_vocab_key(path) in sdr_vocab:
+                        return True
+                except Exception:
+                    pass
+                return False
+
+            try:
+                leftovers = [e for e in await _fresh_elements() if not _in_sdr(e)]
+            except Exception:
+                leftovers = []
+            if leftovers:
+                sys.stdout.write("[SDR] %d control(s) on this page are not in the SDR "
+                                 "— checking each one" % len(leftovers) + os.linesep)
+                sys.stdout.flush()
+
+            seen_extra = set()
+            page_extras = []
+            for xi, el in enumerate(leftovers):
+                key = _sweep_key(el)
+                if key in seen_extra:
+                    continue
+                seen_extra.add(key)
+                name = (el.get("text") or "")[:60]
+                row_id = "x%d" % (len(extras) + 1)
+                try:
+                    # Fresh page per control. Clicking many things into one page
+                    # state leaves the site re-rendered and its triggers detached,
+                    # and the button then looks untagged when it is not.
+                    # A page load per control is a lot to ask of a CDN in a tight
+                    # loop; a breath between them keeps the audit from looking
+                    # like something worth rate-limiting.
+                    await asyncio.sleep(1.2)
+                    try:
+                        if await _sdr_goto(page, page_url, tries=2):
+                            continue        # the site is not answering; skip this one
+                        await _sdr_try_login(page, auth_user, auth_pass)
+                        await asyncio.sleep(1.5)
+                        await page.evaluate(BLOCK_NAVIGATION_JS)
+                        await page.evaluate(INSTRUMENT_TRACKING_JS)
+                        await page.evaluate(EXPOSE_HIDDEN_JS)
+                        await asyncio.sleep(1.0)
+                    except Exception:
+                        pass
+
+                    # The page re-renders after every click, so the element is
+                    # located again rather than trusted from the earlier scan.
+                    current = next((e for e in await _fresh_elements()
+                                    if _sweep_key(e) == key), None)
+                    if not current:
+                        continue
+                    uid = current.get("uid")
+                    loc_el = page.locator('[data-tvuid="%s"]' % uid).first
+                    shot = await _sdr_capture_click_shot(page, SDR_SHOT_DIR, row_id, 1, uid)
+
+                    bookmark = len(all_requests)
+
+                    async def _press():
+                        """One attempt at a real click on this control.
+
+                        A tag manager hangs its link triggers off trusted events,
+                        so a dispatched click runs GA4's own auto-events and none
+                        of the site's — which reads back as "not tagged" for a
+                        button that is tagged. The pointer path is tried first and
+                        the dispatch is only a fallback.
+                        """
+                        try:
+                            await page.evaluate(CLOSE_CONSENT_UI_JS)
+                        except Exception:
+                            pass
+                        try:
+                            await loc_el.evaluate(
+                                "e => e.scrollIntoView({block: 'center', inline: 'center'})")
+                            await asyncio.sleep(0.3)
+                        except Exception:
+                            pass
+                        hit = None
+                        try:
+                            hit = await loc_el.evaluate(PIERCE_OVERLAY_JS)
+                        except Exception:
+                            pass
+                        method = ""
+                        if hit and hit.get("ok"):
+                            try:
+                                for t in ("mouseMoved", "mousePressed", "mouseReleased"):
+                                    a = {"type": t, "x": hit["x"], "y": hit["y"]}
+                                    if t != "mouseMoved":
+                                        a.update({"button": "left", "clickCount": 1})
+                                    await cdp.send("Input.dispatchMouseEvent", a)
+                                    if t == "mousePressed":
+                                        await asyncio.sleep(0.05)
+                                method = "cdp-click"
+                            except Exception:
+                                pass
+                        if not method:
+                            try:
+                                await loc_el.evaluate("e => e.click()")
+                                method = "js-click"
+                            except Exception:
+                                pass
                         try:
                             await page.evaluate(RESTORE_OVERLAY_JS)
                         except Exception:
                             pass
-                    except Exception:
-                        pass
+                        return method
 
-                window_reqs = all_requests[bookmark:]
-                try:
-                    api_caps = await page.evaluate(HARVEST_TRACKING_JS)
-                except Exception:
-                    api_caps = []
-
-                # --- collect what actually fired ---
-                net_events = []
-                for _ri, req in enumerate(window_reqs):
-                    ul = req["url"].lower()
-                    if "/g/collect" in ul or (("google-analytics.com" in ul
-                                               or "analytics.google.com" in ul) and "collect" in ul):
-                        for ev in parse_ga4_event(req["url"], req["post"]):
-                            if ev.get("event") and not _is_noise_event(ev["event"]):
-                                # Which hit carried it. Two tags firing for one
-                                # click travel in the same hit; two separate
-                                # clicks never do.
-                                ev["_hit"] = _ri
-                                net_events.append(ev)
-                                if ev.get("measurement_id"):
-                                    detected_ids.add(ev["measurement_id"])
-
-                # Nothing from the page's own JS is used to judge a row —
-                # only what went over the wire, which is what Omnibug shows.
-                # Only hits on the selected GA4 property count as evidence.
-                if ga4_id and ga4_mode != "any":
-                    scoped = [e for e in net_events if e.get("measurement_id") == ga4_id]
-                else:
-                    scoped = list(net_events)
-
-                expected_event = case["expected_event"]
-                cands = [e for e in scoped if _norm_str(e.get("event")) == _norm_str(expected_event)]
-                # A queued batch can carry another control's click into this
-                # window. When any candidate carries this element's own link
-                # identity, the rest belong to something else.
-                own = [e for e in cands if _is_this_click(e)]
-                if own:
-                    cands = own
-
-                reasons, param_diff, notes = [], [], []
-                matched = None
-                if cands:
-                    # Several hits can carry the same event name; judge against the
-                    # one that satisfies the most of this row's expectations.
-                    def fit(ev):
-                        return sum(1 for p, v in case["expected_params"].items()
-                                   if _sdr_param_matches(
-                                       p, v, _sdr_actual_value(ev.get("params") or {}, p), page_url))
-                    matched = max(cands, key=fit)
-
-                if matched is None:
-                    fired = sorted({e.get("event", "") for e in scoped})
-                    other_prop = sorted({e.get("measurement_id", "") for e in net_events
-                                         if _norm_str(e.get("event")) == _norm_str(expected_event)})
-                    if other_prop:
-                        reasons.append(
-                            f"'{expected_event}' fired only on {', '.join(other_prop)}"
-                            f" — not on the selected property {ga4_id}")
-                    else:
-                        reasons.append(
-                            f"Expected event '{expected_event}' did not fire"
-                            + (f". Events seen: {', '.join(fired)}" if fired else " (no GA4 event fired)"))
-                    if not verified:
-                        # The click was never seen landing on this element, so
-                        # "did not fire" may be about the wrong control — the
-                        # one the row names may not be on the page in the state
-                        # the audit put it in.
-                        reasons.append(
-                            f"click not verified on {(best.get('text') or '')[:40]!r}, which was only"
-                            f" the closest match to {(case.get('button_name') or '')[:50]!r}"
-                            " — this may be the wrong control rather than a missing tag")
-                else:
-                    actual_params = matched.get("params") or {}
-                    for pname, pexp in case["expected_params"].items():
-                        pact = _sdr_actual_value(actual_params, pname)
-                        ok = _sdr_param_matches(pname, pexp, pact, page_url)
-                        cosmetic = False
-                        if not ok and _sdr_cosmetic_match(pexp, pact):
-                            # Same value, written differently. Counts as a pass.
-                            ok = True
-                            cosmetic = True
-                            notes.append(f"{pname}: SDR says '{pexp}', site sends "
-                                         f"'{_sdr_show(pact)}' (spacing/punctuation only)")
-
-                        if not ok and pexp and (pact is None or str(pact) == ""):
-                            # The value IS on the hit, under a different name.
-                            # The sheet names the wrong column; the tagging is
-                            # right. The team reads it the same way — "link
-                            # location needs to be updated instead of file
-                            # location" — and passes the row.
-                            same = sorted({k.split('.')[-1] for k, v in actual_params.items()
-                                           if _norm_str(v) == _norm_str(pexp)
-                                           and k.split('.')[-1] != pname})
-                            if same:
-                                ok = True
-                                cosmetic = True
-                                notes.append(
-                                    f"{pname}: the hit carries '{pexp}' as "
-                                    f"{', '.join(same)} instead — the value is right, "
-                                    f"the SDR names the wrong parameter")
-
-                        param_diff.append({"param": pname, "expected": pexp,
-                                           "actual": "" if pact is None else str(pact),
-                                           "match": ok, "cosmetic": cosmetic})
-                        if not ok:
-                            if pact is None or str(pact) == "":
-                                # Exactly what a person reading Omnibug would
-                                # conclude: the parameter is not on this hit. If it
-                                # rides on some other hit, say which — that is
-                                # still visible in Omnibug and is a real clue.
-                                anywhere = sorted({
-                                    e.get("event", "") for e in net_events
-                                    if _sdr_actual_value(e.get("params") or {}, pname) not in (None, "")
-                                })
-                                if anywhere:
-                                    reasons.append(
-                                        f"{pname}: expected '{pexp}' but not sent on this event "
-                                        f"(it is on the {', '.join(anywhere)} hit)")
-                                else:
-                                    reasons.append(
-                                        f"{pname}: expected '{pexp}' but not present on the GA4 hit")
-                            else:
-                                note = ""
-                                # When the value the site sent matches THIS row's
-                                # own button name but the SDR's expected value does
-                                # not, the sheet is almost certainly wrong — these
-                                # templates are filled by copying a row and the
-                                # text field gets left behind. Saying so turns an
-                                # unexplained failure into a one-line sheet fix.
-                                if pname in ("link_text", "link_url"):
-                                    own = _norm_str(case.get("button_name"))
-                                    def _tk(v):
-                                        return {t for t in re.split(r'[^a-z0-9]+', _norm_str(v)) if len(t) > 2}
-                                    a_t, o_t, e_t = _tk(pact), _tk(own), _tk(pexp)
-                                    if o_t:
-                                        a_fit = len(a_t & o_t) / len(o_t)
-                                        e_fit = len(e_t & o_t) / len(o_t)
-                                        if a_fit >= 0.8 and e_fit < 0.5:
-                                            note = (" — note: what fired matches this row's own"
-                                                    " Link/Button Name, so the SDR's expected value"
-                                                    " looks copied from another row")
-                                # A URL that does not match is a failure. Saying
-                                # that only the host differs points straight at
-                                # the fix: the sheet was written against another
-                                # environment and never updated.
-                                if (pname in ("link_url", "page_location", "file_location")
-                                        and _sdr_url_host_only_diff(pexp, pact)):
-                                    note += (" — only the host differs, so the SDR still points"
-                                             " at a different environment than the page tested")
-                                reasons.append(
-                                    f"{pname}: expected '{pexp}' but got "
-                                    f"'{_sdr_show(pact)}'{note}")
-
-                # Two click reports on one property means the click is counted
-                # twice — two exit_links, or a site_link and an exit_link
-                # together. It fails the row even when the expected event
-                # itself matched, because the extra hit is a real defect in
-                # what GA4 records. A second property receiving its own single
-                # click event is dual tagging, not a duplicate.
-                dup_by_prop = {}
-                # Only a row decided on ONE click can be judged for double
-                # counting. A second candidate, or a retry, clicks the same
-                # control again — its beacon is identical to the first one's
-                # and a queued flush can land both in one window, which read as
-                # the site counting a click twice when it was the audit.
-                single_click = (_cand_i == 0 and not toggled
-                                and 'cdp-retry' not in (click_method or ''))
-                for e in scoped if single_click else []:
-                    # Only this element's own hits count. The same batch often
-                    # carries clicks made earlier on other controls, and
-                    # counting those failed a row for someone else's doing.
-                    if _sdr_is_click_event(e.get("event")) and _is_this_click(e):
-                        dup_by_prop.setdefault(
-                            (e.get("measurement_id", ""), e.get("_hit")), []).append(
-                            e.get("event", ""))
-                for (prop, _h), names in sorted(dup_by_prop.items(),
-                                                key=lambda kv: (str(kv[0][0]), kv[0][1] or 0)):
-                    if len(names) < 2:
+                    click_method = await _press()
+                    if not click_method:
                         continue
-                    counted = {}
-                    for n in names:
-                        counted[n] = counted.get(n, 0) + 1
-                    desc = ", ".join(f"{n} ×{c}" if c > 1 else n
-                                     for n, c in sorted(counted.items()))
-                    reasons.append(
-                        f"Click counted twice on {prop or 'the same GA4 property'}: "
-                        f"{desc} fired on this one click — only one should")
 
-                status = "PASS" if not reasons else "FAIL"
-                if status == "PASS" and not verified:
-                    # Everything matched, but we could not prove the click landed on
-                    # this exact element — say so rather than quietly passing it.
-                    notes.append("click could not be verified on this exact element")
-                # Cosmetic notes ride along with the verdict so a pass still shows
-                # what differed, without turning it into a failure.
-                if notes:
-                    prefix = "Passed with notes — " if status == "PASS" else "Also (not counted as failure) — "
-                    reasons.append(prefix + "; ".join(notes))
-
-                if os.environ.get("TV_DEBUG_CAND"):
-                    sys.stdout.write(
-                        "      CAND[%d] zone=%s hints=%s method=%s blocked=%r -> event=%r params_ok=%d/%d" % (
-                            _cand_i, best.get('zone'),
-                            [h for h in (best.get('hints') or [])
-                             if h in ('isi', 'header', 'footer', 'nav', 'sticky')],
-                            click_method, el_res_blocked,
-                            (matched or {}).get('event'),
-                            sum(1 for d in param_diff if d["match"]), len(param_diff))
-                        + os.linesep)
-                    sys.stdout.flush()
-                attempts.append({
-                    # Rank by: did the expected event fire, then how many of
-                    # the row's parameters agreed. The candidate that best
-                    # satisfies the row is the control the row meant.
-                    "fit": (1 if matched is not None else 0,
-                            sum(1 for d in param_diff if d["match"]),
-                            -len(reasons)),
-                    "status": status, "reasons": list(reasons),
-                    "matched": matched, "param_diff": list(param_diff),
-                    "scoped": list(scoped), "best": best,
-                    "click_method": click_method, "verified": verified,
-                    "shot_click": shot_click,
-                })
-                if status == "PASS":
-                    break
-                # If another candidate is still to be tried, the loop reloads
-                # the page for it rather than continuing from this click.
-
-            if not attempts:
-                _record(case, "FAIL", "Element found but could not be clicked")
-                sys.stdout.write(f"[SDR]   [{ci+1}/{len(page_cases)}] \"{label}\" -> CLICK FAILED\n")
-                sys.stdout.flush()
-                continue
-
-            pick = max(attempts, key=lambda a: a["fit"])
-            status = pick["status"]
-            reasons = pick["reasons"]
-            matched = pick["matched"]
-            param_diff = pick["param_diff"]
-            scoped = pick["scoped"]
-            best = pick["best"]
-            click_method = pick["click_method"]
-            verified = pick["verified"]
-            shot_click = pick.get("shot_click", "")
-            if len(attempts) > 1:
-                reasons.append(f"(tried {len(attempts)} candidate elements; reporting the closest fit)")
-
-            tested_keys.add(_sweep_key(best))
-            _record(case, status, "; ".join(reasons), {
-                "actual_event": (matched or {}).get("event", ""),
-                "actual_params": (matched or {}).get("params", {}),
-                "fired_events": sorted({e.get("event", "") for e in scoped}),
-                "param_diff": param_diff,
-                "matched_element": best.get("text", "")[:60],
-                "measurement_id": (matched or {}).get("measurement_id", ""),
-                "click_method": click_method,
-                "click_verified": verified,
-                "shot_click": shot_click,
-            })
-            # A page can hold dozens of rows and take ten minutes; waiting for
-            # the page to end before saving would still lose most of a run
-            # that dies part-way through one.
-            if (ci + 1) % 5 == 0:
-                _flush(partial=True)
-
-            mark = "PASS" if status == "PASS" else "FAIL"
-            sys.stdout.write(f"[SDR]   [{ci+1}/{len(page_cases)}] \"{label}\" -> {mark}"
-                             f"{'' if status == 'PASS' else ' | ' + '; '.join(reasons)[:110]}\n")
-            sys.stdout.flush()
-
-            try:
-                await page.keyboard.press("Escape")
-            except Exception:
-                pass
-            try:
-                for extra_pg in context.pages:
-                    if extra_pg != page:
-                        await extra_pg.close()
-            except Exception:
-                pass
-            # A click may have escaped the blocker via a JS redirect.
-            try:
-                if _norm_url(page.url) != _norm_url(page_url):
-                    await page.goto(page_url, wait_until="domcontentloaded", timeout=30000)
-                    await asyncio.sleep(1.5)
-                    await page.evaluate(BLOCK_NAVIGATION_JS)
-                    await page.evaluate(INSTRUMENT_TRACKING_JS)
-                    await page.evaluate(EXPOSE_HIDDEN_JS)
-                    await asyncio.sleep(0.5)
-                    discovered = {}
-                    _absorb(await page.evaluate(DISCOVER_CLICKABLES_JS))
-                    elements = list(discovered.values())
-            except Exception:
-                pass
-
-        # ---- what the SDR never mentioned ----
-        # The SDR says what should be tagged. It cannot say what was left out
-        # of it, and a button that is on the page but not in the sheet is the
-        # gap a manual pass is looking for. So every remaining control is
-        # clicked too, and reported as tagged (with what it sent) or not.
-        def _in_sdr(el):
-            if _sweep_key(el) in tested_keys:
-                return True
-            if _sdr_vocab_key(el.get("text")) in sdr_vocab:
-                return True
-            href = str(el.get("href") or "")
-            if href and _sdr_vocab_key(href) in sdr_vocab:
-                return True
-            # A URL is written a dozen ways; compare the path as well.
-            try:
-                path = urlparse(href).path.strip("/")
-                if path and _sdr_vocab_key(path) in sdr_vocab:
-                    return True
-            except Exception:
-                pass
-            return False
-
-        try:
-            leftovers = [e for e in await _fresh_elements() if not _in_sdr(e)]
-        except Exception:
-            leftovers = []
-        if leftovers:
-            sys.stdout.write("[SDR] %d control(s) on this page are not in the SDR "
-                             "— checking each one" % len(leftovers) + os.linesep)
-            sys.stdout.flush()
-
-        seen_extra = set()
-        page_extras = []
-        for xi, el in enumerate(leftovers):
-            key = _sweep_key(el)
-            if key in seen_extra:
-                continue
-            seen_extra.add(key)
-            name = (el.get("text") or "")[:60]
-            row_id = "x%d" % (len(extras) + 1)
-            try:
-                # Fresh page per control. Clicking many things into one page
-                # state leaves the site re-rendered and its triggers detached,
-                # and the button then looks untagged when it is not.
-                # A page load per control is a lot to ask of a CDN in a tight
-                # loop; a breath between them keeps the audit from looking
-                # like something worth rate-limiting.
-                await asyncio.sleep(1.2)
-                try:
-                    if await _sdr_goto(page, page_url, tries=2):
-                        continue        # the site is not answering; skip this one
-                    await _sdr_try_login(page, auth_user, auth_pass)
-                    await asyncio.sleep(1.5)
-                    await page.evaluate(BLOCK_NAVIGATION_JS)
-                    await page.evaluate(INSTRUMENT_TRACKING_JS)
-                    await page.evaluate(EXPOSE_HIDDEN_JS)
+                    # Same wait the rows get: hold the window open when something
+                    # is on its way, close it quickly when nothing is.
                     await asyncio.sleep(1.0)
+                    try:
+                        expect = bool(await page.evaluate(PEEK_TRACKING_JS))
+                    except Exception:
+                        expect = False
+                    started = time.time()
+                    min_wait = SDR_MIN_BEACON_WAIT if expect else 0.8
+                    deadline = started + (SDR_BEACON_MAX_WAIT if expect
+                                          else SDR_QUEUED_BEACON_WAIT)
+                    last_n, last_change = len(all_requests), time.time()
+                    quiet = 2.0 if expect else 0.8
+
+                    def _ga4_since_click():
+                        return any('/g/collect' in r["url"] for r in all_requests[bookmark:])
+
+                    while time.time() < deadline:
+                        await asyncio.sleep(0.25)
+                        if len(all_requests) != last_n:
+                            last_n, last_change = len(all_requests), time.time()
+                            continue
+                        if time.time() - started < min_wait:
+                            continue
+                        # Silence after something arrived means it is over; silence
+                        # with nothing yet may just be a queued batch still to come.
+                        if (expect or _ga4_since_click()) and time.time() - last_change >= quiet:
+                            break
+
+                    def _collect():
+                        got = []
+                        for req in all_requests[bookmark:]:
+                            ul = req["url"].lower()
+                            if "/g/collect" in ul or (("google-analytics.com" in ul
+                                                       or "analytics.google.com" in ul)
+                                                      and "collect" in ul):
+                                for ev in parse_ga4_event(req["url"], req["post"]):
+                                    if ev.get("event") and not _is_noise_event(ev["event"]):
+                                        got.append(ev)
+                                        if ev.get("measurement_id"):
+                                            detected_ids.add(ev["measurement_id"])
+                        if ga4_id and ga4_mode != "any":
+                            return [e for e in got if e.get("measurement_id") == ga4_id]
+                        return got
+
+                    scoped_x = _collect()
+                    # Nothing here names this control, and the click went through
+                    # the dispatch fallback: that is the signature of a trigger
+                    # that only listens to real pointer events. Worth one honest
+                    # second try before calling the button untagged.
+                    _, sc = _sweep_pick_event(scoped_x, name, current.get("href", ""))
+                    if sc < 3 and click_method != "cdp-click":
+                        if await _press():
+                            await asyncio.sleep(1.0)
+                            started = time.time()
+                            while time.time() - started < SDR_MIN_BEACON_WAIT:
+                                await asyncio.sleep(0.3)
+                                _, sc2 = _sweep_pick_event(
+                                    _collect(), name, current.get("href", ""))
+                                if sc2 >= 3:
+                                    break
+                            scoped_x = _collect()
+
+                    # The verdict waits until the whole page is swept, because
+                    # telling a click's own hit from a timer's needs to know what
+                    # fires in every window.
+                    rec = {
+                        "excel_row": row_id,
+                        "page_url": page_url,
+                        "location": current.get("zone", "") or "",
+                        "button_name": name,
+                        "link_url": current.get("href", "") or "",
+                        "status": "NOT TAGGED",
+                        "actual_event": "", "actual_params": {}, "measurement_id": "",
+                        "fired_events": [], "param_diff": [], "reason": "",
+                        "shot_click": shot,
+                        "_raw_events": scoped_x,
+                    }
+                    extras.append(rec)
+                    page_extras.append(rec)
+                    sys.stdout.write("[SDR]   not-in-SDR [%d/%d] \"%s\" -> %d hit(s)%s"
+                                     % (xi + 1, len(leftovers), name[:34],
+                                        len(scoped_x), os.linesep))
+                    sys.stdout.flush()
+                except Exception as e:
+                    sys.stdout.write("[SDR]   not-in-SDR \"%s\" -> could not test (%s)%s"
+                                     % (name[:34], str(e)[:60], os.linesep))
+                    sys.stdout.flush()
+
+            _sweep_resolve(page_extras)
+            # Draw this page's read-outs now. Leaving them all to the end meant a
+            # run that was cancelled — or simply stopped because it was taking too
+            # long — handed back a workbook with no parameter evidence in it at
+            # all, for the rows as well as the extras.
+            await _draw_panels()
+            if page_extras:
+                n_tag = sum(1 for e in page_extras if e["status"] == "TAGGED")
+                sys.stdout.write("[SDR] Not in SDR on this page: %d tagged, %d not tagged"
+                                 % (n_tag, len(page_extras) - n_tag) + os.linesep)
+                sys.stdout.flush()
+
+            # Page finished — checkpoint before moving to the next.
+            _flush(partial=True)
+        except Exception as _page_err:
+            _left = [c for c in page_cases if not _already_recorded(c)]
+            for c in _left:
+                _record(c, "SKIPPED",
+                        "Page could not be completed - the browser errored "
+                        "part-way through it: " + str(_page_err)[:90])
+            sys.stdout.write("[SDR] !! %s abandoned (%s) - %d row(s) left "
+                             "Not Tested%s"
+                             % (page_url, str(_page_err)[:70], len(_left),
+                                os.linesep))
+            sys.stdout.flush()
+            _flush(partial=True)
+            if _session_lost(_page_err):
+                try:
+                    await _new_session()
                 except Exception:
                     pass
-
-                # The page re-renders after every click, so the element is
-                # located again rather than trusted from the earlier scan.
-                current = next((e for e in await _fresh_elements()
-                                if _sweep_key(e) == key), None)
-                if not current:
-                    continue
-                uid = current.get("uid")
-                loc_el = page.locator('[data-tvuid="%s"]' % uid).first
-                shot = await _sdr_capture_click_shot(page, SDR_SHOT_DIR, row_id, 1, uid)
-
-                bookmark = len(all_requests)
-
-                async def _press():
-                    """One attempt at a real click on this control.
-
-                    A tag manager hangs its link triggers off trusted events,
-                    so a dispatched click runs GA4's own auto-events and none
-                    of the site's — which reads back as "not tagged" for a
-                    button that is tagged. The pointer path is tried first and
-                    the dispatch is only a fallback.
-                    """
-                    try:
-                        await page.evaluate(CLOSE_CONSENT_UI_JS)
-                    except Exception:
-                        pass
-                    try:
-                        await loc_el.evaluate(
-                            "e => e.scrollIntoView({block: 'center', inline: 'center'})")
-                        await asyncio.sleep(0.3)
-                    except Exception:
-                        pass
-                    hit = None
-                    try:
-                        hit = await loc_el.evaluate(PIERCE_OVERLAY_JS)
-                    except Exception:
-                        pass
-                    method = ""
-                    if hit and hit.get("ok"):
-                        try:
-                            for t in ("mouseMoved", "mousePressed", "mouseReleased"):
-                                a = {"type": t, "x": hit["x"], "y": hit["y"]}
-                                if t != "mouseMoved":
-                                    a.update({"button": "left", "clickCount": 1})
-                                await cdp.send("Input.dispatchMouseEvent", a)
-                                if t == "mousePressed":
-                                    await asyncio.sleep(0.05)
-                            method = "cdp-click"
-                        except Exception:
-                            pass
-                    if not method:
-                        try:
-                            await loc_el.evaluate("e => e.click()")
-                            method = "js-click"
-                        except Exception:
-                            pass
-                    try:
-                        await page.evaluate(RESTORE_OVERLAY_JS)
-                    except Exception:
-                        pass
-                    return method
-
-                click_method = await _press()
-                if not click_method:
-                    continue
-
-                # Same wait the rows get: hold the window open when something
-                # is on its way, close it quickly when nothing is.
-                await asyncio.sleep(1.0)
-                try:
-                    expect = bool(await page.evaluate(PEEK_TRACKING_JS))
-                except Exception:
-                    expect = False
-                started = time.time()
-                min_wait = SDR_MIN_BEACON_WAIT if expect else 0.8
-                deadline = started + (SDR_BEACON_MAX_WAIT if expect
-                                      else SDR_QUEUED_BEACON_WAIT)
-                last_n, last_change = len(all_requests), time.time()
-                quiet = 2.0 if expect else 0.8
-
-                def _ga4_since_click():
-                    return any('/g/collect' in r["url"] for r in all_requests[bookmark:])
-
-                while time.time() < deadline:
-                    await asyncio.sleep(0.25)
-                    if len(all_requests) != last_n:
-                        last_n, last_change = len(all_requests), time.time()
-                        continue
-                    if time.time() - started < min_wait:
-                        continue
-                    # Silence after something arrived means it is over; silence
-                    # with nothing yet may just be a queued batch still to come.
-                    if (expect or _ga4_since_click()) and time.time() - last_change >= quiet:
-                        break
-
-                def _collect():
-                    got = []
-                    for req in all_requests[bookmark:]:
-                        ul = req["url"].lower()
-                        if "/g/collect" in ul or (("google-analytics.com" in ul
-                                                   or "analytics.google.com" in ul)
-                                                  and "collect" in ul):
-                            for ev in parse_ga4_event(req["url"], req["post"]):
-                                if ev.get("event") and not _is_noise_event(ev["event"]):
-                                    got.append(ev)
-                                    if ev.get("measurement_id"):
-                                        detected_ids.add(ev["measurement_id"])
-                    if ga4_id and ga4_mode != "any":
-                        return [e for e in got if e.get("measurement_id") == ga4_id]
-                    return got
-
-                scoped_x = _collect()
-                # Nothing here names this control, and the click went through
-                # the dispatch fallback: that is the signature of a trigger
-                # that only listens to real pointer events. Worth one honest
-                # second try before calling the button untagged.
-                _, sc = _sweep_pick_event(scoped_x, name, current.get("href", ""))
-                if sc < 3 and click_method != "cdp-click":
-                    if await _press():
-                        await asyncio.sleep(1.0)
-                        started = time.time()
-                        while time.time() - started < SDR_MIN_BEACON_WAIT:
-                            await asyncio.sleep(0.3)
-                            _, sc2 = _sweep_pick_event(
-                                _collect(), name, current.get("href", ""))
-                            if sc2 >= 3:
-                                break
-                        scoped_x = _collect()
-
-                # The verdict waits until the whole page is swept, because
-                # telling a click's own hit from a timer's needs to know what
-                # fires in every window.
-                rec = {
-                    "excel_row": row_id,
-                    "page_url": page_url,
-                    "location": current.get("zone", "") or "",
-                    "button_name": name,
-                    "link_url": current.get("href", "") or "",
-                    "status": "NOT TAGGED",
-                    "actual_event": "", "actual_params": {}, "measurement_id": "",
-                    "fired_events": [], "param_diff": [], "reason": "",
-                    "shot_click": shot,
-                    "_raw_events": scoped_x,
-                }
-                extras.append(rec)
-                page_extras.append(rec)
-                sys.stdout.write("[SDR]   not-in-SDR [%d/%d] \"%s\" -> %d hit(s)%s"
-                                 % (xi + 1, len(leftovers), name[:34],
-                                    len(scoped_x), os.linesep))
-                sys.stdout.flush()
-            except Exception as e:
-                sys.stdout.write("[SDR]   not-in-SDR \"%s\" -> could not test (%s)%s"
-                                 % (name[:34], str(e)[:60], os.linesep))
-                sys.stdout.flush()
-
-        _sweep_resolve(page_extras)
-        # Draw this page's read-outs now. Leaving them all to the end meant a
-        # run that was cancelled — or simply stopped because it was taking too
-        # long — handed back a workbook with no parameter evidence in it at
-        # all, for the rows as well as the extras.
-        await _draw_panels()
-        if page_extras:
-            n_tag = sum(1 for e in page_extras if e["status"] == "TAGGED")
-            sys.stdout.write("[SDR] Not in SDR on this page: %d tagged, %d not tagged"
-                             % (n_tag, len(page_extras) - n_tag) + os.linesep)
-            sys.stdout.flush()
-
-        # Page finished — checkpoint before moving to the next.
-        _flush(partial=True)
 
     await _draw_panels()
     _flush(partial=False)
@@ -6950,16 +7074,40 @@ async def main():
             sys.stdout.write("[SDR] Could not determine start URL — pass --start-url\n"); sys.stdout.flush()
             return
 
+        # A pass that dies part-way must still hand over what it proved.
+        # Until now an error anywhere inside validate_sdr travelled out of
+        # here as a traceback: the run stopped, and because everything
+        # below was skipped, no workbook and no flat report were written
+        # at all - the operator was left with a half-finished run and
+        # nothing to show for it.
+        sdr_out = None
+        sdr_ended_early = ""
         async with async_playwright() as p:
             browser = await p.chromium.launch(
                 headless=True,
                 args=['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'])
-            sdr_out = await validate_sdr(browser, sdr_path, start_url,
-                                         sheet_name=sheet_name,
-                                         ga4_id=ga4_id, ga4_mode=ga4_mode,
-                                         resume=bool(getattr(args, 'resume', False)),
-                                         qa_column=(getattr(args, 'qa_column', '') or ''))
-            await browser.close()
+            try:
+                sdr_out = await validate_sdr(browser, sdr_path, start_url,
+                                             sheet_name=sheet_name,
+                                             ga4_id=ga4_id, ga4_mode=ga4_mode,
+                                             resume=bool(getattr(args, 'resume', False)),
+                                             qa_column=(getattr(args, 'qa_column', '') or ''))
+            except Exception as _run_err:
+                sdr_ended_early = str(_run_err)[:200]
+                sys.stdout.write("[SDR] !! the run ended early: %s%s"
+                                 % (sdr_ended_early, os.linesep))
+                sys.stdout.flush()
+            try:
+                await browser.close()
+            except Exception:
+                pass
+
+        if sdr_out is None:
+            sdr_out = _sdr_recover_checkpoint(sdr_path, sheet_name,
+                                              start_url, ga4_id)
+            sys.stdout.write("[SDR] recovered %d checkpointed row(s) - the report covers those and stops there%s"
+                             % (len(sdr_out.get("results", [])), os.linesep))
+            sys.stdout.flush()
 
         meta = sdr_out.get("meta", {})
         results = sdr_out.get("results", [])
@@ -7005,9 +7153,13 @@ async def main():
                        "detected_ga4_ids": sdr_out.get("detected_ga4_ids", []),
                        "not_in_sdr": sdr_out.get("not_in_sdr", []),
                        "failure_patterns": patterns,
-                       "partial": False,
+                       "partial": bool(sdr_ended_early),
+                       "ended_early": sdr_ended_early,
                        "completed": len(results),
-                       "total_cases": len(results),
+                       # The sheet total, not the number of rows reached, so a
+                       # run that ended early offers Resume with honest numbers
+                       # instead of looking like it covered everything.
+                       "total_cases": len(meta.get("cases") or []) or len(results),
                        "results": results}, f, indent=2, default=str)
 
         # 1) Flat report — one row per SDR case, with the reason spelled out.

@@ -1610,8 +1610,10 @@ async function sdrLoadResults() {
 
     sdrEl('sdrDownloadFilled').classList.remove('hidden');
     // The filled SDR is kept current page by page; the flat report is only
-    // written once a run finishes.
-    sdrEl('sdrDownloadReport').classList.toggle('hidden', !!d.partial);
+    // written once a run finishes — or, when a run died part-way, once the
+    // checkpoint it left behind has been written out, which `ended_early`
+    // marks. Hiding it on `partial` alone withheld a report that was there.
+    sdrEl('sdrDownloadReport').classList.toggle('hidden', !!d.partial && !d.ended_early);
 
     const pass = rows.filter(r => r.status === 'PASS').length;
     const fail = rows.filter(r => r.status === 'FAIL').length;

@@ -40,6 +40,23 @@ let validatorProcess = null;
 let validatorLogs = [];
 let cancelRequested = false;
 
+// An SDR pass prints a line per row for half an hour and the server stays up
+// between runs, so this array only ever grew. Only the tail is ever shown, so
+// keep a window of it and drop the rest.
+const LOG_LIMIT = 500;
+function pushLog(chunk, prefix = '') {
+    // stdout arrives in chunks, not lines: one 'data' event can carry six
+    // rows, or half of one. Splitting here keeps a row per entry, so the tail
+    // the UI shows is the last 20 rows rather than the last 20 chunks — and
+    // so every stderr line carries the prefix, not just the first in a chunk.
+    for (const line of String(chunk).split(/\r?\n/)) {
+        if (line.trim()) validatorLogs.push(prefix + line.trim());
+    }
+    if (validatorLogs.length > LOG_LIMIT) {
+        validatorLogs.splice(0, validatorLogs.length - LOG_LIMIT);
+    }
+}
+
 function killValidatorProcess(reason = 'cancelled by user') {
     if (!validatorProcess) return false;
     cancelRequested = true;
@@ -93,8 +110,8 @@ app.post('/api/tag-validator/run-single', (req, res) => {
     validatorProcess = spawn(pyCmd, ['-u', 'bulk_tag_validator.py', '--mode', auditMode], { cwd: __dirname });
 
     const proc = validatorProcess;
-    proc.stdout.on('data', d => validatorLogs.push(d.toString().trim()));
-    proc.stderr.on('data', d => validatorLogs.push("ERROR: " + d.toString().trim()));
+    proc.stdout.on('data', d => pushLog(d));
+    proc.stderr.on('data', d => pushLog(d, 'ERROR: '));
     proc.on('close', code => {
         validatorLogs.push(cancelRequested ? 'Run cancelled.' : `Finished with code ${code}`);
         // Only clear the handle if it still points at THIS process. A run
@@ -116,8 +133,8 @@ app.post('/api/tag-validator/run', (req, res) => {
     validatorProcess = spawn(pyCmd, ['-u', 'bulk_tag_validator.py', '--mode', mode], { cwd: __dirname });
 
     const proc = validatorProcess;
-    proc.stdout.on('data', d => validatorLogs.push(d.toString().trim()));
-    proc.stderr.on('data', d => validatorLogs.push("ERROR: " + d.toString().trim()));
+    proc.stdout.on('data', d => pushLog(d));
+    proc.stderr.on('data', d => pushLog(d, 'ERROR: '));
     proc.on('close', code => {
         validatorLogs.push(cancelRequested ? 'Run cancelled.' : `Finished with code ${code}`);
         // Only clear the handle if it still points at THIS process. A run
@@ -296,8 +313,8 @@ app.post('/api/sdr/run', (req, res) => {
     }
     validatorProcess = spawn(pyCmd, args, { cwd: __dirname, env });
     const proc = validatorProcess;
-    proc.stdout.on('data', d => validatorLogs.push(d.toString().trim()));
-    proc.stderr.on('data', d => validatorLogs.push("ERROR: " + d.toString().trim()));
+    proc.stdout.on('data', d => pushLog(d));
+    proc.stderr.on('data', d => pushLog(d, 'ERROR: '));
     proc.on('close', code => {
         validatorLogs.push(cancelRequested ? 'Run cancelled.' : `Finished with code ${code}`);
         // Only clear the handle if it still points at THIS process. A run
@@ -355,8 +372,8 @@ app.post('/api/tag-validator/crawl', (req, res) => {
     const pyCmd = process.platform === 'win32' ? 'python' : 'python3';
     validatorProcess = spawn(pyCmd, ['-u', 'domain_crawler.py', url, String(max)], { cwd: __dirname });
     const crawlProc = validatorProcess;
-    crawlProc.stdout.on('data', d => validatorLogs.push(d.toString().trim()));
-    crawlProc.stderr.on('data', d => validatorLogs.push("ERROR: " + d.toString().trim()));
+    crawlProc.stdout.on('data', d => pushLog(d));
+    crawlProc.stderr.on('data', d => pushLog(d, 'ERROR: '));
     crawlProc.on('close', code => {
         validatorLogs.push(cancelRequested ? 'Crawl cancelled.' : `Crawl finished with code ${code}`);
         if (validatorProcess === crawlProc) validatorProcess = null;
@@ -383,8 +400,8 @@ app.post('/api/tag-validator/crawl-and-validate', (req, res) => {
     const pyCmd = process.platform === 'win32' ? 'python' : 'python3';
     validatorProcess = spawn(pyCmd, ['-u', 'domain_crawler.py', url, String(max)], { cwd: __dirname });
     const cvProc = validatorProcess;
-    cvProc.stdout.on('data', d => validatorLogs.push(d.toString().trim()));
-    cvProc.stderr.on('data', d => validatorLogs.push("ERROR: " + d.toString().trim()));
+    cvProc.stdout.on('data', d => pushLog(d));
+    cvProc.stderr.on('data', d => pushLog(d, 'ERROR: '));
     cvProc.on('close', code => {
         // Another run may already own the slot; never touch it if so.
         if (validatorProcess !== cvProc) return;
@@ -397,8 +414,8 @@ app.post('/api/tag-validator/crawl-and-validate', (req, res) => {
         if (code !== 0) { validatorProcess = null; return; }
         validatorProcess = spawn(pyCmd, ['-u', 'bulk_tag_validator.py', '--mode', auditMode], { cwd: __dirname });
         const valProc = validatorProcess;
-        valProc.stdout.on('data', d => validatorLogs.push(d.toString().trim()));
-        valProc.stderr.on('data', d => validatorLogs.push("ERROR: " + d.toString().trim()));
+        valProc.stdout.on('data', d => pushLog(d));
+        valProc.stderr.on('data', d => pushLog(d, 'ERROR: '));
         valProc.on('close', c2 => {
             validatorLogs.push(cancelRequested ? 'Validation cancelled.' : `Validation finished with code ${c2}`);
             if (validatorProcess === valProc) validatorProcess = null;
