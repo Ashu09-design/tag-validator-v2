@@ -278,7 +278,8 @@ app.post('/api/sdr/detect-ga4', (req, res) => {
 app.post('/api/sdr/run', (req, res) => {
     if (validatorProcess) return res.status(400).json({ error: 'Running' });
     if (!fs.existsSync(SDR_PATH)) return res.status(400).json({ error: 'Upload an SDR file first' });
-    const { sheet, ga4Id, startUrl, qaColumn, resume, authUser, authPass } = req.body || {};
+    const { sheet, ga4Id, startUrl, qaColumn, resume, findUntagged,
+            authUser, authPass } = req.body || {};
     if (!ga4Id) return res.status(400).json({ error: 'Select which GA4 measurement ID to validate against' });
 
     const args = ['-u', 'bulk_tag_validator.py', '--mode', 'sdr', '--sdr', SDR_PATH,
@@ -288,6 +289,10 @@ app.post('/api/sdr/run', (req, res) => {
     if (qaColumn) args.push('--qa-column', qaColumn);
     // Continue an interrupted run rather than re-clicking hundreds of rows.
     if (resume) args.push('--resume');
+    // The untagged-element scan clicks every control the SDR never mentions,
+    // at a page load each. It triples how long a pass takes, so a plain run
+    // tests the sheet's rows and this only happens when it was asked for.
+    if (findUntagged) args.push('--find-untagged');
     // A fresh run must not inherit the previous run's checkpoint — but it must
     // not destroy it either. These passes take half an hour, and deleting the
     // last one the moment someone starts another (or mis-clicks Run) throws
@@ -297,6 +302,7 @@ app.post('/api/sdr/run', (req, res) => {
 
     cancelRequested = false;
     validatorLogs = [`Starting SDR validation — sheet "${sheet || '(auto)'}" against ${ga4Id}...`];
+    if (findUntagged) validatorLogs.push('Untagged-element scan is on — this run will also click and photograph controls the SDR never mentions, which takes considerably longer.');
     const pyCmd = process.platform === 'win32' ? 'python' : 'python3';
     // Credentials for a protected staging site travel in the environment, not
     // in argv: anything on the command line is readable by every process on

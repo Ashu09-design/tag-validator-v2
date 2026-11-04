@@ -1340,6 +1340,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
 let sdrSheets = [];
 let sdrPollTimer = null;
+// The untagged-element scan costs a page load per control and triples how
+// long a pass takes, so it is a setting the operator turns on for the runs
+// where coverage is the question - never the default.
+let sdrFindUntagged = false;
 
 function sdrEl(id) { return document.getElementById(id); }
 
@@ -1421,6 +1425,19 @@ function sdrUpdateRunState() {
     const ga4Ok = idSel && idSel.value;
     btn.disabled = !(sheetOk && ga4Ok);
     btn.title = ga4Ok ? '' : 'Choose which GA4 property to validate against first';
+    const sweep = sdrEl('sdrFindUntaggedBtn');
+    if (sweep) sweep.disabled = false;
+}
+
+// Reflect the setting on the button itself. A toggle that looks the same
+// pressed and unpressed is worse than no toggle: the operator cannot tell
+// whether this run is the quick one or the hour-long one.
+function sdrRenderFindUntagged() {
+    const btn = sdrEl('sdrFindUntaggedBtn');
+    if (!btn) return;
+    btn.setAttribute('aria-pressed', sdrFindUntagged ? 'true' : 'false');
+    const label = sdrEl('sdrFindUntaggedLabel');
+    if (label) label.textContent = 'Find untagged elements: ' + (sdrFindUntagged ? 'On' : 'Off');
 }
 
 // Everything downstream of the file belongs to THAT file: its sheets, its
@@ -1530,6 +1547,8 @@ async function sdrRun(resume) {
     if (!ga4Id) { alert('Choose which GA4 measurement ID to validate against'); return; }
 
     sdrEl('sdrRunBtn').disabled = true;
+    const sweepBtn = sdrEl('sdrFindUntaggedBtn');
+    if (sweepBtn) sweepBtn.disabled = true;
     sdrEl('sdrResumeBtn').classList.add('hidden');
     sdrEl('sdrCancelBtn').classList.remove('hidden');
     sdrEl('sdrDownloadFilled').classList.add('hidden');
@@ -1542,6 +1561,7 @@ async function sdrRun(resume) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ sheet: sheet, ga4Id: ga4Id, qaColumn: qaColumn,
                                    startUrl: startUrl, resume: !!resume,
+                                   findUntagged: sdrFindUntagged,
                                    authUser: (sdrEl('sdrAuthUser') || {}).value || '',
                                    authPass: (sdrEl('sdrAuthPass') || {}).value || '' })
         });
@@ -1688,6 +1708,12 @@ document.addEventListener('DOMContentLoaded', () => {
     if (run) run.addEventListener('click', () => sdrRun(false));
     const res = document.getElementById('sdrResumeBtn');
     if (res) res.addEventListener('click', () => sdrRun(true));
+    const sweep = document.getElementById('sdrFindUntaggedBtn');
+    if (sweep) sweep.addEventListener('click', () => {
+        sdrFindUntagged = !sdrFindUntagged;
+        sdrRenderFindUntagged();
+    });
+    sdrRenderFindUntagged();
     const sheetSel = document.getElementById('sdrSheet');
     if (sheetSel) sheetSel.addEventListener('change', sdrOnSheetChange);
     const idSel = document.getElementById('sdrGa4Id');

@@ -482,6 +482,17 @@
             background: var(--t-bad); border-color: var(--c-bad); color: var(--c-bad);
         }
 
+        /* A button that holds a setting rather than doing something. It has to
+           read as off or on at a glance, because the whole point of it is that
+           nothing slow happens until somebody turns it on. */
+        .btn-toggle[aria-pressed="true"] {
+            background: var(--t-ok); border-color: var(--c-ok); color: var(--c-ok);
+            font-weight: 600;
+        }
+        .btn-toggle[aria-pressed="true"]:hover:not(:disabled) {
+            background: var(--t-ok); border-color: var(--c-ok); color: var(--c-ok);
+        }
+
         .btn-download {
             background: var(--surface); color: var(--c-ok);
             border-color: var(--e-ok);
@@ -1146,6 +1157,23 @@
                     <div style="font-size:0.72rem;color:var(--muted);margin-top:6px">
                         Covers both kinds of gate: the browser's own sign-in box, and a
                         login form on the page. Used only for this run — never written to disk.
+                    </div>
+                </div>
+
+                <!-- Step 6: the untagged-element scan, off until it is asked for -->
+                <div style="margin-bottom:18px">
+                    <label style="display:block;font-size:0.75rem;color:var(--muted);margin-bottom:6px">
+                        <b style="color:var(--text)">6.</b> Untagged elements <span style="opacity:.75">(optional — slow)</span>
+                    </label>
+                    <button id="sdrFindUntaggedBtn" type="button" class="btn btn-toggle" aria-pressed="false"
+                            title="Also click every control the SDR never mentions and report whether it is tagged">
+                        <svg class="ic"><use href="#i-search"/></svg><span id="sdrFindUntaggedLabel">Find untagged elements: Off</span>
+                    </button>
+                    <div style="font-size:0.72rem;color:var(--muted);margin-top:6px">
+                        Off, the run tests the rows in your sheet and nothing else. On, it also clicks every
+                        button and link the SDR never mentions, records whether it is tagged, photographs it,
+                        and adds a <b>Not in SDR</b> sheet to the workbook — one page load per control, so
+                        expect the pass to take considerably longer.
                     </div>
                 </div>
 

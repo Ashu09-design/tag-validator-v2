@@ -4935,7 +4935,7 @@ def _sdr_recover_checkpoint(sdr_path, sheet_name, start_url, ga4_id):
 async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                        ga4_id="", ga4_mode="specific", resume=False,
                        progress_path="sdr_results.json", qa_column="",
-                       filled_path="sdr_filled.xlsx"):
+                       filled_path="sdr_filled.xlsx", find_untagged=False):
     """Automate a manual SDR QA pass.
 
     For every SDR row: open the page it names, find the button it names, click
@@ -4946,6 +4946,12 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
 
     ga4_id / ga4_mode select which GA4 property counts as the source of truth
     on sites that tag to more than one.
+
+    find_untagged turns on the other half of coverage: every control the SDR
+    never mentions is clicked too and reported as tagged or not, with a
+    picture of it. That costs a page load and a beacon window per control -
+    longer than the rows the audit is actually for - so it stays off until
+    the operator asks for it.
     """
     parsed = parse_sdr_file(sdr_path, sheet_name, base_url=start_url)
     cases = parsed["cases"]
@@ -4957,6 +4963,12 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
         sys.stdout.write(f"[SDR] Validating against GA4 property {ga4_id} (mode={ga4_mode})\n")
     else:
         sys.stdout.write("[SDR] No GA4 property selected — accepting a hit on any property\n")
+    if find_untagged:
+        sys.stdout.write("[SDR] Untagged-element scan is ON — controls the SDR "
+                         "never mentions get clicked and photographed too\n")
+    else:
+        sys.stdout.write("[SDR] Untagged-element scan is off — testing only the "
+                         "SDR's own rows\n")
     sys.stdout.flush()
     if not cases:
         return {"meta": parsed, "results": []}
@@ -6422,6 +6434,10 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
             # of it, and a button that is on the page but not in the sheet is the
             # gap a manual pass is looking for. So every remaining control is
             # clicked too, and reported as tagged (with what it sent) or not.
+            #
+            # Each one costs a page load and a beacon window, so this is the
+            # slow half of the pass: it runs only when the operator asked for
+            # it, and a plain run tests the sheet's own rows and nothing else.
             def _in_sdr(el):
                 if _sweep_key(el) in tested_keys:
                     return True
@@ -6440,7 +6456,8 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                 return False
 
             try:
-                leftovers = [e for e in await _fresh_elements() if not _in_sdr(e)]
+                leftovers = ([e for e in await _fresh_elements() if not _in_sdr(e)]
+                             if find_untagged else [])
             except Exception:
                 leftovers = []
             if leftovers:
@@ -7072,6 +7089,8 @@ async def main():
                         help="Which QA column to fill in the SDR (e.g. 'Live/Prod QA')")
     parser.add_argument("--resume", dest="resume", action="store_true",
                         help="Continue a previous SDR run instead of re-testing rows already done")
+    parser.add_argument("--find-untagged", dest="find_untagged", action="store_true",
+                        help="Also click every control the SDR never mentions and report whether it is tagged (slow; off by default)")
     parser.add_argument("--list-sdr-sheets", dest="list_sdr_sheets_path",
                         help="Print the sheets in an SDR workbook as JSON, then exit")
     args = parser.parse_args()
@@ -7132,7 +7151,8 @@ async def main():
                                              sheet_name=sheet_name,
                                              ga4_id=ga4_id, ga4_mode=ga4_mode,
                                              resume=bool(getattr(args, 'resume', False)),
-                                             qa_column=(getattr(args, 'qa_column', '') or ''))
+                                             qa_column=(getattr(args, 'qa_column', '') or ''),
+                                             find_untagged=bool(getattr(args, 'find_untagged', False)))
             except Exception as _run_err:
                 sdr_ended_early = str(_run_err)[:200]
                 sys.stdout.write("[SDR] !! the run ended early: %s%s"
