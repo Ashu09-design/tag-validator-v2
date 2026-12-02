@@ -23,6 +23,7 @@ import sys
 import json
 import argparse
 import datetime
+import unicodedata
 from urllib.parse import unquote, parse_qs, urlparse
 
 # Force UTF-8 on stdout/stderr so log lines with Unicode (->, arrows, em-dashes,
@@ -4770,6 +4771,14 @@ def _sdr_location_detail(case):
 # can still be tidied up later.
 def _sdr_cosmetic_key(v):
     s = _norm_str(v)
+    # "Save with Alle" in the sheet and "save with allē" on the page are the
+    # same words typed twice, and so are "BOTOX® Cosmetic" and "Botox
+    # Cosmetic". An accent or a registered-trademark mark is how a label gets
+    # written in two places, not a tagging defect - and a row failed on one
+    # buries the failures that are real.
+    s = unicodedata.normalize('NFKD', s)
+    s = ''.join(c for c in s if not unicodedata.combining(c))
+    s = re.sub(r'[®™©℠]', '', s)
     s = s.replace('&', ' and ')
     s = re.sub(r'[_\-–—/\\.:;,!?\'"“”‘’()\[\]]+', ' ', s)
     s = re.sub(r'\s+', ' ', s)
@@ -6169,6 +6178,28 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                             return bool(lu and want_href
                                         and (_url_keys(lu, page_url) & _url_keys(want_href, page_url)))
 
+                        def _is_other_click(ev):
+                            """Does this hit plainly name a control we did not click?
+
+                            A hit carrying no link identity at all may still be
+                            this click - some tags send the event and little
+                            else. One that names a different link belongs to
+                            something else: the menu that had to be opened to
+                            reach this item, or an earlier click the site
+                            flushed out of its queue.
+                            """
+                            if _is_this_click(ev):
+                                return False
+                            prm = ev.get("params") or {}
+                            lt = _norm_str(prm.get("link_text", ""))
+                            if lt and want_text and lt != want_text:
+                                return True
+                            lu = str(prm.get("link_url", "") or "")
+                            if lu and want_href and not (_url_keys(lu, page_url)
+                                                         & _url_keys(want_href, page_url)):
+                                return True
+                            return False
+
                         def _click_answered():
                             for r in all_requests[bookmark:]:
                                 if '/g/collect' not in r["url"]:
@@ -6293,8 +6324,20 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                         # window. When any candidate carries this element's own link
                         # identity, the rest belong to something else.
                         own = [e for e in cands if _is_this_click(e)]
+                        foreign = []
                         if own:
                             cands = own
+                        elif cands and all(_is_other_click(e) for e in cands):
+                            # The expected event is in this window, but every
+                            # hit carrying it names a different control. Judging
+                            # the row on one of those reported another button's
+                            # values as this row's failure - "Treatment Journey
+                            # sent link_text 'treatment areas'" - which sends
+                            # the team hunting a tag bug that is not there. A
+                            # hit that is not this click's is not evidence about
+                            # this row, so the row is judged on nothing and
+                            # says so.
+                            foreign, cands = cands, []
 
                         reasons, param_diff, notes = [], [], []
                         # A manual reviewer does not come back with "failed".
@@ -6318,7 +6361,18 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                             fired = sorted({e.get("event", "") for e in scoped})
                             other_prop = sorted({e.get("measurement_id", "") for e in net_events
                                                  if _norm_str(e.get("event")) == _norm_str(expected_event)})
-                            if other_prop:
+                            if foreign:
+                                who = sorted({
+                                    _sdr_show((e.get("params") or {}).get("link_text")
+                                              or (e.get("params") or {}).get("link_url") or "?")
+                                    for e in foreign})[:3]
+                                reasons.append(
+                                    f"'{expected_event}' did fire inside this window, but every hit "
+                                    f"carrying it names a different control ({', '.join(repr(w) for w in who)})"
+                                    f" — the menu opened to reach this link, or an earlier click the site "
+                                    f"flushed out of its queue. Nothing arrived for this control itself, so "
+                                    f"the row was not judged on someone else's hit")
+                            elif other_prop:
                                 reasons.append(
                                     f"'{expected_event}' fired only on {', '.join(other_prop)}"
                                     f" — not on the selected property {ga4_id}")
