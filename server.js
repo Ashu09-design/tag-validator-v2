@@ -356,7 +356,17 @@ app.get('/api/sdr/download', (req, res) => {
     // Name it after the SDR it came from: runs for several sites otherwise
     // pile up as indistinguishable "SDR-QA-Filled (8).xlsx".
     const site = path.parse(currentSdrName()).name.replace(/[\\/:*?"<>|]+/g, '').replace(/^[\s_]+|\s+$/g, '');
-    res.download(p, `${flat ? 'SDR-QA-Report' : 'SDR-QA-Filled'}${site ? '_' + site : ''}_${fileStamp(p)}.xlsx`);
+    // A run rewrites this workbook after every page, so a download can land
+    // mid-swap. Answer that with a message the UI can show rather than
+    // dropping the connection: a dropped connection reaches the browser as
+    // "could not reach the server", which sends people hunting a crash that
+    // did not happen.
+    const name = `${flat ? 'SDR-QA-Report' : 'SDR-QA-Filled'}${site ? '_' + site : ''}_${fileStamp(p)}.xlsx`;
+    res.download(p, name, (err) => {
+        if (!err) return;
+        if (res.headersSent) { try { res.end(); } catch {} return; }
+        res.status(503).send('The report is being rewritten right now — try again in a few seconds.');
+    });
 });
 
 // === DOMAIN CRAWL: discover same-domain URLs ===

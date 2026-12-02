@@ -7504,7 +7504,16 @@ def write_sdr_verdicts(sdr_path, meta, results, out_path, qa_column="", extras=N
 
     _write_not_in_sdr_sheet(wb, extras or [])
 
-    wb.save(out_path)
+    # The filled workbook is rewritten after every page so an interrupted run
+    # still hands one over - which means someone can be downloading it while
+    # it is being written. Saving in place leaves a window where the file on
+    # disk is a few megabytes of half a workbook, and on Windows a reader that
+    # catches it there gets a broken file or a locked one. Write beside it and
+    # swap: a download either gets the previous complete workbook or the new
+    # one, never the middle of either.
+    tmp = out_path + ".tmp"
+    wb.save(tmp)
+    os.replace(tmp, out_path)
     return out_path
 
 
