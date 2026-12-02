@@ -4701,6 +4701,25 @@ def _sdr_ident_clean(v):
     return s
 
 
+# Shorthand an SDR writes where the page spells the words out. ISI is the one
+# that matters: every sheet of this kind calls the safety panel "ISI", and the
+# control that opens it is labelled "View full safety information". With no
+# word in common there is nothing to match on at all.
+_SDR_SHORTHAND = {
+    'isi': 'important safety information',
+    'pi': 'prescribing information',
+}
+
+
+def _sdr_expand_shorthand(v):
+    """The same phrase with the sheet's abbreviations written out."""
+    s = _norm_str(v)
+    if not s:
+        return ''
+    out = [_SDR_SHORTHAND.get(w, w) for w in re.split(r'[^a-z0-9]+', s) if w]
+    return ' '.join(out)
+
+
 def _sdr_ident_weak(v):
     """True when this names nothing a page could be searched for.
 
@@ -4893,14 +4912,24 @@ def _sdr_score_element(case, el, base_url=""):
     el_href = el.get('href') or ''
     zone = (el.get('zone') or 'body').lower()
 
+    # Does the row name anything a page could be searched for?
+    weak_name = (_sdr_ident_weak(case.get('button_name'))
+                 and _sdr_ident_weak(case.get('link_text')))
+
     want_url = case.get('link_url') or ''
     if want_url:
         # Resolve against the page being tested: SDRs write relative values
         # ("/", "/search") while discovery stores the browser-resolved
-        # absolute href. A bare "/" is the site root — a real identifier for
-        # the logo, and the most common SDR row of all.
-        if _url_keys(want_url, base_url) & _url_keys(el_href, base_url):
-            score += 10
+        # absolute href.
+        want_keys = _url_keys(want_url, base_url)
+        if want_keys & _url_keys(el_href, base_url):
+            # The site root is barely an identifier: the logo, a Home link and
+            # every breadcrumb point at it. It deserves a strong vote when the
+            # row also names the control, and very little when the row's name
+            # is an icon - that is how the ISI opener, whose link url this
+            # sheet writes as "/", came back matched to the site logo.
+            root_only = not (want_keys - _url_keys(base_url, base_url))
+            score += 4 if (root_only and weak_name) else 10
 
     def _tokens(v):
         return {t for t in re.split(r'[^a-z0-9]+', _sdr_label_norm(v)) if len(t) > 2}
@@ -4966,12 +4995,30 @@ def _sdr_score_element(case, el, base_url=""):
     # isi icon", and that is in the markup. Used only when the name itself
     # says nothing, so a row with a real name is never dragged off it.
     desc = []
-    if _sdr_ident_weak(case.get('button_name')) and _sdr_ident_weak(case.get('link_text')):
+    if weak_name:
         prm = case.get('expected_params') or {}
         desc = [v for v in (prm.get('link_details'), prm.get('link_type'))
                 if v and not _sdr_ident_weak(v)]
         for v in desc:
-            name_score = max(name_score, _agree(v))
+            name_score = max(name_score, _agree(v), _agree(_sdr_expand_shorthand(v)))
+        # The region the row pins the control to is also a description when
+        # nothing else is: "ISI banner" written out is most of the opener's
+        # own label. Only consulted for a row that names nothing, so a row
+        # with a real name is never pulled toward its section heading.
+        said = []
+        for v in (case.get('location'), prm.get('link_location'),
+                  prm.get('content_type')):
+            if v and not _sdr_ident_weak(v):
+                name_score = max(name_score, _agree(_sdr_expand_shorthand(v)))
+                said.append(v)
+        # And when the row's words ARE the shorthand, match on what it stands
+        # for on its own. "ISI" is nothing a page says out loud; "important
+        # safety information" is most of the opener's label, and the rest of
+        # the row's phrasing only dilutes it.
+        said.extend(x for x in (prm.get('link_details'), prm.get('link_type')) if x)
+        for word in set(re.split(r'[^a-z0-9]+', _norm_str(' '.join(said)))):
+            if word in _SDR_SHORTHAND:
+                name_score = max(name_score, _agree(_SDR_SHORTHAND[word]))
 
     # Icon-only controls carry no usable label, so let a distinctive word from
     # the sheet match the icon's own name in the markup. Generic words are
@@ -5768,11 +5815,19 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                         by_name = [x for x in cands if x[2] >= 8]
                         by_text = [x for x in cands if x[1] >= 8]
                         pool = by_name or by_text or cands
-                        b, bs = None, 0
+                        # Ties on the total go to the element whose own label
+                        # agrees with the row, not to whichever the page
+                        # happened to render first. The ISI opener and the
+                        # site logo both scored 6 for the opener's row - one
+                        # because its label is the row's, the other because it
+                        # shares the row's "/" - and discovery order handed it
+                        # to the logo.
+                        b, bs = None, ()
                         for sc, tsc, nsc, e in pool:
-                            if sc > bs:
-                                b, bs = e, sc
-                        return b, bs
+                            key = (sc, tsc, nsc)
+                            if key > bs:
+                                b, bs = e, key
+                        return b, (bs[0] if bs else 0)
 
                     def _ordered(cands):
                         """Best-first, but only within the tier that actually agrees."""
@@ -5785,7 +5840,8 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                         by_name = [x for x in cands if x[2] >= 8]
                         by_text = [x for x in cands if x[1] >= 8]
                         pool = by_name or by_text or cands
-                        return [e for _s, _t, _n, e in sorted(pool, key=lambda x: -x[0])]
+                        return [e for _s, _t, _n, e in
+                                sorted(pool, key=lambda x: (-x[0], -x[1], -x[2]))]
 
                     scored_now = _score_all(elements)
                     best, best_score = _pick_best(scored_now)
@@ -5893,6 +5949,11 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                     attempts = []
                     for _cand_i, _cand_meta in enumerate(candidates[:SDR_MAX_CANDIDATES]):
                         best = _cand_meta
+                        # How well THIS candidate answers the row, kept so the
+                        # verdict can be given to the control the row names
+                        # rather than to whichever control happened to fire.
+                        _c_sc, _c_tsc, _c_nsc = _sdr_score_element(case, _cand_meta, page_url)
+                        _cand_match = max(_c_tsc, _c_nsc)
                         if _cand_i > 0:
                             # Start this attempt from a page in its resting state, then
                             # find the same control again by fingerprint — the uid it
@@ -6210,6 +6271,20 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                         # this element's link identity — the site has answered, only
                         # with a different event name, and nothing more is coming.
                         want_event = _norm_str(case["expected_event"])
+                        # Every name this click could be reported under: what the
+                        # element renders, the names it answers to for assistive
+                        # tech, and the name the row itself gives it. The site
+                        # reports the ISI opener as link_text "+" - the glyph a
+                        # visitor sees - while the button's accessible label is
+                        # "View full safety information". Matching on the element's
+                        # own text alone threw the control's own hit away as
+                        # somebody else's, and the row was judged on nothing.
+                        want_names = {_norm_str(best.get("text") or "")}
+                        want_names.update(_norm_str(l) for l in (best.get("labels") or []))
+                        want_names.update(_norm_str(v) for v in (
+                            case.get("link_text"), case.get("button_name"),
+                            (case.get("expected_params") or {}).get("link_text")))
+                        want_names.discard('')
                         want_text = _norm_str(best.get("text") or "")
                         want_href = best.get("href") or ""
 
@@ -6222,7 +6297,7 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                             """
                             prm = ev.get("params") or {}
                             lt = _norm_str(prm.get("link_text", ""))
-                            if lt and want_text and lt == want_text:
+                            if lt and lt in want_names:
                                 return True
                             lu = str(prm.get("link_url", "") or "")
                             return bool(lu and want_href
@@ -6242,7 +6317,7 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                                 return False
                             prm = ev.get("params") or {}
                             lt = _norm_str(prm.get("link_text", ""))
-                            if lt and want_text and lt != want_text:
+                            if lt and want_names and lt not in want_names:
                                 return True
                             lu = str(prm.get("link_url", "") or "")
                             if lu and want_href and not (_url_keys(lu, page_url)
@@ -6622,10 +6697,19 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                                 + os.linesep)
                             sys.stdout.flush()
                         attempts.append({
-                            # Rank by: did the expected event fire, then how many of
-                            # the row's parameters agreed. The candidate that best
-                            # satisfies the row is the control the row meant.
-                            "fit": (1 if matched is not None else 0,
+                            # The element the row NAMES is the element under test.
+                            # Ranking "did anything fire" first let a neighbour that
+                            # happened to fire take the row: the ISI opener fires
+                            # nothing on this site, so its row was handed to the site
+                            # logo and reported the logo's values as the opener's
+                            # failure - a tag bug that is not there, while the real
+                            # one (nothing fires) went unreported. A manual pass does
+                            # not go clicking other buttons until one answers. Only
+                            # candidates that answer the row equally well - three
+                            # buttons sharing a name - are then separated by what
+                            # actually fired and how much of the row it satisfied.
+                            "fit": (_cand_match,
+                                    1 if matched is not None else 0,
                                     sum(1 for d in param_diff
                                         if d["match"] and d.get("verdict") != "EXTRA"),
                                     -len(reasons)),
