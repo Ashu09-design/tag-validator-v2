@@ -3750,6 +3750,47 @@ def _shrink_png(path, width=640):
         pass
 
 
+# What a row, and each of its fields, can come back as. A manual pass writes
+# these four words; collapsing them to Pass/Fail is what made the tool's
+# output disagree with the sheet beside it.
+SDR_FIELD_VERDICTS = ("PASS", "FAIL", "VERIFY", "EXTRA")
+
+
+def _sdr_field_verdict(d):
+    """One field's verdict, for results written before verdicts existed."""
+    v = d.get("verdict")
+    if v in SDR_FIELD_VERDICTS:
+        return v
+    if not d.get("match"):
+        return "FAIL"
+    return "VERIFY" if d.get("cosmetic") else "PASS"
+
+
+def _sdr_field_counts(r):
+    counts = dict.fromkeys(SDR_FIELD_VERDICTS, 0)
+    for d in r.get("param_diff", []) or []:
+        counts[_sdr_field_verdict(d)] += 1
+    return counts
+
+
+def _sdr_field_lines(r):
+    """Every field the row was judged on, one line each.
+
+    A verdict nobody can check is not QA. Listing only the failures asks the
+    reader to take the rest on trust, which is exactly what the manual pass
+    does not do - it writes a line per field and signs off on all of them.
+    """
+    out = []
+    for d in r.get("param_diff", []) or []:
+        got = d.get("actual")
+        out.append("%s | expected: %s | actual: %s | %s" % (
+            d.get("param", ""),
+            d.get("expected", "") or "-",
+            got if got not in (None, "") else "(not sent)",
+            _sdr_field_verdict(d)))
+    return out
+
+
 def _sdr_panel_html(r):
     """An Omnibug-style read-out of the hit this row was judged on."""
     import html as _h
@@ -3766,14 +3807,17 @@ def _sdr_panel_html(r):
         seen.add(d["param"])
         got = d.get("actual") or ""
         ok = d.get("match")
-        mark = "✓" if ok and not d.get("cosmetic") else ("≈" if ok else "✕")
-        colour = "#15803d" if ok and not d.get("cosmetic") else ("#b45309" if ok else "#b42318")
+        fv = _sdr_field_verdict(d)
+        mark = {"PASS": "✓", "VERIFY": "≈", "EXTRA": "+"}.get(fv, "✕")
+        colour = {"PASS": "#15803d", "VERIFY": "#b45309",
+                  "EXTRA": "#6d28d9"}.get(fv, "#b42318")
         rows.append(
             '<tr><td class="m" style="color:%s">%s</td><td class="k">%s</td>'
             '<td class="v">%s</td><td class="e">%s</td></tr>' % (
                 colour, mark, _h.escape(str(d["param"])),
                 _h.escape(str(got) if got else "(not sent)"),
-                "" if ok else "expected " + _h.escape(str(d.get("expected", "")))))
+                "not in the SDR" if fv == "EXTRA"
+                else ("" if ok else "expected " + _h.escape(str(d.get("expected", ""))))))
     for k, v in (r.get("actual_params") or {}).items():
         if k in seen:
             continue
@@ -4196,11 +4240,21 @@ def _sdr_pick_columns(headers):
     norm = [_sdr_norm_header(h) for h in headers]
     picked, taken = {}, set()
 
+    # "Event Type (event_type)" is a GA4 parameter the tag carries, not the
+    # kind of interaction the row describes. Both read as "event type" once
+    # normalised, so a sheet that names its interaction column anything else
+    # had its event_type parameter eaten by the Click Type rule - and then
+    # the row was never judged on it. An explicit (parameter) annotation
+    # settles it: that column belongs to the tag.
+    annotated = {i for i, h in enumerate(headers)
+                 if re.search(r'\(([a-z_][a-z0-9_ ]*)\)\s*$', str(h or '').strip().lower())}
+
     for key, (exact, loose) in _SDR_COLUMN_RULES.items():
+        skip = annotated if key == 'ctype' else set()
         found = 0
         for want in exact:
             for i, h in enumerate(norm):
-                if h == want and (i + 1) not in taken:
+                if h == want and (i + 1) not in taken and i not in skip:
                     found = i + 1
                     break
             if found:
@@ -4208,7 +4262,7 @@ def _sdr_pick_columns(headers):
         if not found:
             for want in loose:
                 for i, h in enumerate(norm):
-                    if want in h and (i + 1) not in taken:
+                    if want in h and (i + 1) not in taken and i not in skip:
                         found = i + 1
                         break
                 if found:
@@ -4289,6 +4343,35 @@ def _sdr_header_row_from_grid(grid, max_scan=8):
     return best if best_score >= 2 else 1
 
 
+def _sdr_headers_from_grid(grid, hr):
+    """The column names, with the banner row standing in for blank cells.
+
+    These workbooks carry two header rows: a banner naming the raw JSON
+    parameter, and under it the human column name. Most columns have both -
+    but the tail of the sheet does not. Every parameter added after the
+    template was written, plus the QA columns the team fills in by hand, is
+    named ONLY on the banner row.
+
+    Reading the header row alone dropped those columns silently: on the Botox
+    sheet that was twenty-odd expected parameters and the Live QA column
+    itself. Rows were then judged on a handful of fields and passed, when the
+    sheet asks for all of them. So each column takes the lowest name written
+    above the data.
+    """
+    width = max((len(r) for r in grid[:hr]), default=0)
+    names = []
+    for c in range(width):
+        name = ''
+        for r in range(hr, 0, -1):
+            row = grid[r - 1]
+            v = str(row[c] or '').strip() if c < len(row) else ''
+            if v:
+                name = v
+                break
+        names.append(name)
+    return names
+
+
 def list_sdr_sheets(sdr_path):
     """Describe every sheet so the UI can offer a picker.
 
@@ -4305,7 +4388,7 @@ def list_sdr_sheets(sdr_path):
         try:
             grid = _sdr_grid(ws)
             hr = _sdr_header_row_from_grid(grid)
-            hdr = [str(v or '').strip() for v in (grid[hr - 1] if hr <= len(grid) else ())]
+            hdr = _sdr_headers_from_grid(grid, hr)
             low = [h.lower() for h in hdr]
             cols, p_cols, _qa = _sdr_pick_columns(hdr)
             c_url = cols.get('url') or 1
@@ -4373,7 +4456,7 @@ def parse_sdr_file(sdr_path, sheet_name=None, base_url=""):
 
     grid = _sdr_grid(ws)
     hr = _sdr_header_row_from_grid(grid)
-    headers = [str(v or '').strip() for v in (grid[hr - 1] if hr <= len(grid) else ())]
+    headers = _sdr_headers_from_grid(grid, hr)
     low = [h.lower() for h in headers]
 
     cols, param_cols, qa_cols = _sdr_pick_columns(headers)
@@ -4393,10 +4476,10 @@ def parse_sdr_file(sdr_path, sheet_name=None, base_url=""):
 
         name = _sdr_clean(_sdr_cellv(grid, r, c_name)) if c_name else ''
         expected_event = _sdr_clean(_sdr_cellv(grid, r, c_event)) if c_event else ''
-        if not expected_event:
+        if not expected_event and not name:
             continue   # spacer / section heading / not a test case
 
-        expected_params = {}
+        expected_params, unspecified = {}, []
         for col, pname in param_cols.items():
             v = _sdr_clean(_sdr_cellv(grid, r, col))
             # "<link url>", "<provider_name>" and friends are authoring
@@ -4405,6 +4488,14 @@ def parse_sdr_file(sdr_path, sheet_name=None, base_url=""):
             # such row for no reason, so they are treated as unspecified.
             if v and not re.fullmatch(r'<[^>]*>', v.strip()):
                 expected_params[pname] = v
+            else:
+                # A dash, or a column the row leaves empty, is an expectation
+                # too: the sheet names this parameter and says nothing belongs
+                # under it here. A value arriving there is an extra nobody
+                # signed off, which a manual reviewer writes down. Dropping
+                # these columns made that invisible, so they are remembered -
+                # for review, never as a failure.
+                unspecified.append(pname)
 
         # Which column names the control is not fixed. Some sheets fill
         # "Link/Button Name" on every row; others leave it blank throughout and
@@ -4442,6 +4533,7 @@ def parse_sdr_file(sdr_path, sheet_name=None, base_url=""):
             "link_url": expected_params.get('link_url', ''),
             "expected_event": expected_event,
             "expected_params": expected_params,
+            "unspecified_params": unspecified,
         })
 
     try:
@@ -4526,6 +4618,26 @@ def _sdr_show(v):
     return s if len(s) <= 160 else s[:157] + '...'
 
 
+# Parameters whose value is an address rather than a label.
+SDR_URL_PARAMS = ('link_url', 'download_file_name', 'file_location', 'page_location')
+
+
+def _sdr_query(u):
+    """A url's query as a comparable set of key=value pairs, or None.
+
+    The matching keys used everywhere else drop the query deliberately, so
+    that a link discovered as "/search" still matches a beacon reporting
+    "/search?x=1". For judging an SDR row that is too loose: five YouTube rows
+    on this sheet differ ONLY by ?v=, and without the query all five compare
+    equal and four of them pass on the wrong video.
+    """
+    s = str(u or '')
+    if '?' not in s:
+        return None
+    q = s.split('?', 1)[1].split('#', 1)[0]
+    return {p for p in (x.strip() for x in q.split('&')) if p}
+
+
 def _sdr_param_matches(pname, expected, actual, base_url=""):
     """Compare one expected SDR parameter against what actually fired.
 
@@ -4537,7 +4649,15 @@ def _sdr_param_matches(pname, expected, actual, base_url=""):
     if actual is None:
         return False
     exp, act = str(expected), str(actual)
-    if pname in ('link_url', 'download_file_name', 'file_location', 'page_location'):
+    if pname in SDR_URL_PARAMS:
+        # When the SDR wrote a query, it is part of what was asked for and
+        # has to agree. When it wrote none, an extra query on the live link
+        # is not judged here - it is reported for review instead, because
+        # session and campaign parameters get appended to real links all the
+        # time and failing on those would bury the real defects.
+        eq = _sdr_query(exp)
+        if eq is not None and eq != (_sdr_query(act) or set()):
+            return False
         ek, ak = _url_keys(exp, base_url), _url_keys(act, base_url)
         if ek and ak and (ek & ak):
             return True
@@ -5074,6 +5194,8 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
             "actual_params": {},
             "fired_events": [],
             "param_diff": [],
+            "extra_values": [],
+            "verify_fields": [],
             "matched_element": "",
             "click_method": "",
             "click_verified": False,
@@ -5479,6 +5601,20 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                 # execution context is no reason to abandon the rows after it.
                 try:
 
+                    # The sheet names a control and leaves its GA4 Event Name
+                    # blank. There is nothing to judge a hit against, so the row
+                    # cannot pass or fail - but it used to be dropped from the
+                    # run entirely, and a row the operator can see in their own
+                    # sheet with no verdict beside it reads as "covered".
+                    if not case.get("expected_event"):
+                        _record(case, "SKIPPED",
+                                "The SDR names no GA4 event for this row, so there is "
+                                "nothing to validate against - fill in the GA4 Event "
+                                "Name column and run it again")
+                        sys.stdout.write(f"[SDR]   [{ci+1}/{len(page_cases)}] \"{label}\" -> NO EXPECTED EVENT (skipped)\n")
+                        sys.stdout.flush()
+                        continue
+
                     # Not every SDR row describes a click. Page-load, history-change
                     # and page-view rows have no button to press, and consent-banner
                     # rows are deliberately out of scope for the audit. Calling those
@@ -5674,7 +5810,13 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                             else:
                                 detail = (f" — '{probe}' does appear on the page, so the control exists"
                                           f" but could not be matched to this row")
-                        _record(case, "FAIL",
+                        # "Not Found" is a different finding from "Fail", and
+                        # the manual pass writes them in separate words: Fail
+                        # means the tag is wrong, Not Found means the control
+                        # was never reached, so the tag was never exercised.
+                        # Reporting both as Fail made the two indistinguishable
+                        # in the one column the team reads.
+                        _record(case, "NOT FOUND",
                                 f"Element not found on page (looked for name '{case.get('button_name')}'"
                                 f"{', url ' + case['link_url'] if case.get('link_url') else ''}){detail}")
                         sys.stdout.write(f"[SDR]   [{ci+1}/{len(page_cases)}] \"{label}\" -> NOT FOUND\n")
@@ -6155,6 +6297,13 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                             cands = own
 
                         reasons, param_diff, notes = [], [], []
+                        # A manual reviewer does not come back with "failed".
+                        # They come back with a line per field, and three
+                        # kinds of finding: this is wrong, this arrived that
+                        # nobody asked for, and this needs a human eye. Only
+                        # the first decides the verdict; the other two are
+                        # carried beside it so nothing is quietly dropped.
+                        extra_values, verify_fields = [], []
                         matched = None
                         if cands:
                             # Several hits can carry the same event name; judge against the
@@ -6216,9 +6365,25 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                                             f"{', '.join(same)} instead — the value is right, "
                                             f"the SDR names the wrong parameter")
 
+                                # A query the SDR never wrote, on a link that
+                                # otherwise matches. Not a failure - these get
+                                # appended by campaigns and session tooling -
+                                # but the reviewer should see it.
+                                if (ok and pname in SDR_URL_PARAMS
+                                        and _sdr_query(pexp) is None
+                                        and _sdr_query(pact)):
+                                    cosmetic = True
+                                    notes.append(f"{pname}: the live link carries a query string "
+                                                 f"the SDR does not write - '{_sdr_show(pact)}'")
+
+                                verdict = "PASS" if (ok and not cosmetic) else (
+                                    "VERIFY" if ok else "FAIL")
                                 param_diff.append({"param": pname, "expected": pexp,
                                                    "actual": "" if pact is None else str(pact),
-                                                   "match": ok, "cosmetic": cosmetic})
+                                                   "match": ok, "cosmetic": cosmetic,
+                                                   "verdict": verdict})
+                                if verdict == "VERIFY":
+                                    verify_fields.append(pname)
                                 if not ok:
                                     if pact is None or str(pact) == "":
                                         # Exactly what a person reading Omnibug would
@@ -6268,6 +6433,26 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                                             f"{pname}: expected '{pexp}' but got "
                                             f"'{_sdr_show(pact)}'{note}")
 
+                            # ---- what arrived that the row never asked for ----
+                            # The sheet names a parameter and leaves it as a
+                            # dash: that is the team saying nothing belongs
+                            # there. A value under it is not a failure - the
+                            # SDR may simply be behind the site - but it is
+                            # the finding a manual pass writes in the margin,
+                            # and it was invisible here because unexpected
+                            # columns were dropped at parse time.
+                            for pname in case.get("unspecified_params", []):
+                                if pname in case["expected_params"]:
+                                    continue
+                                pact = _sdr_actual_value(actual_params, pname)
+                                if pact is None or str(pact).strip() == "":
+                                    continue
+                                extra_values.append({"param": pname,
+                                                     "actual": str(pact)})
+                                param_diff.append({"param": pname, "expected": "-",
+                                                   "actual": str(pact), "match": True,
+                                                   "cosmetic": False, "verdict": "EXTRA"})
+
                         # Two click reports on one property means the click is counted
                         # twice — two exit_links, or a site_link and an exit_link
                         # together. It fails the row even when the expected event
@@ -6308,6 +6493,11 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                             # Everything matched, but we could not prove the click landed on
                             # this exact element — say so rather than quietly passing it.
                             notes.append("click could not be verified on this exact element")
+                        if extra_values:
+                            notes.append(
+                                "extra values the SDR does not ask for — "
+                                + "; ".join("%s = %r" % (e["param"], _sdr_show(e["actual"]))
+                                            for e in extra_values[:8]))
                         # Cosmetic notes ride along with the verdict so a pass still shows
                         # what differed, without turning it into a failure.
                         if notes:
@@ -6322,7 +6512,9 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                                      if h in ('isi', 'header', 'footer', 'nav', 'sticky')],
                                     click_method, el_res_blocked,
                                     (matched or {}).get('event'),
-                                    sum(1 for d in param_diff if d["match"]), len(param_diff))
+                                    sum(1 for d in param_diff
+                                        if d["match"] and d.get("verdict") != "EXTRA"),
+                                    len(param_diff))
                                 + os.linesep)
                             sys.stdout.flush()
                         attempts.append({
@@ -6330,10 +6522,13 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                             # the row's parameters agreed. The candidate that best
                             # satisfies the row is the control the row meant.
                             "fit": (1 if matched is not None else 0,
-                                    sum(1 for d in param_diff if d["match"]),
+                                    sum(1 for d in param_diff
+                                        if d["match"] and d.get("verdict") != "EXTRA"),
                                     -len(reasons)),
                             "status": status, "reasons": list(reasons),
                             "matched": matched, "param_diff": list(param_diff),
+                            "extra_values": list(extra_values),
+                            "verify_fields": list(verify_fields),
                             "scoped": list(scoped), "best": best,
                             "click_method": click_method, "verified": verified,
                             "shot_click": shot_click,
@@ -6354,6 +6549,8 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                     reasons = pick["reasons"]
                     matched = pick["matched"]
                     param_diff = pick["param_diff"]
+                    extra_values = pick.get("extra_values") or []
+                    verify_fields = pick.get("verify_fields") or []
                     scoped = pick["scoped"]
                     best = pick["best"]
                     click_method = pick["click_method"]
@@ -6368,6 +6565,8 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                         "actual_params": (matched or {}).get("params", {}),
                         "fired_events": sorted({e.get("event", "") for e in scoped}),
                         "param_diff": param_diff,
+                        "extra_values": extra_values,
+                        "verify_fields": verify_fields,
                         "matched_element": best.get("text", "")[:60],
                         "measurement_id": (matched or {}).get("measurement_id", ""),
                         "click_method": click_method,
@@ -6712,8 +6911,13 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
 
     p = sum(1 for r in results if r["status"] == "PASS")
     f = sum(1 for r in results if r["status"] == "FAIL")
+    nf = sum(1 for r in results if r["status"] == "NOT FOUND")
     s = sum(1 for r in results if r["status"] == "SKIPPED")
-    sys.stdout.write(f"[SDR] DONE — {p} PASS, {f} FAIL, {s} SKIPPED (of {len(results)})\n")
+    rev = sum(1 for r in results
+              if (r.get("extra_values") or [])
+              or any(_sdr_field_verdict(d) == "VERIFY" for d in r.get("param_diff", [])))
+    sys.stdout.write(f"[SDR] DONE — {p} PASS, {f} FAIL, {nf} NOT FOUND, {s} NOT TESTED"
+                     f" (of {len(results)}); {rev} row(s) have something to review\n")
     if detected_ids:
         sys.stdout.write(f"[SDR] GA4 properties seen on site: {', '.join(sorted(detected_ids))}\n")
     sys.stdout.flush()
@@ -6917,6 +7121,13 @@ def _write_not_in_sdr_sheet(wb, extras):
     _add_shot_columns(ws, 1, ordered, row_of=lambda e: line_of.get(id(e)))
 
 
+# The words the QA column takes. "Not Found" is deliberately not "Fail": the
+# control was never reached, so nothing was proved about its tag, and a team
+# reading the column needs to tell the two apart to know what to do next.
+SDR_VERDICT_WORDS = {"PASS": "Pass", "FAIL": "Fail",
+                     "NOT FOUND": "Not Found", "SKIPPED": "Not Tested"}
+
+
 def write_sdr_verdicts(sdr_path, meta, results, out_path, qa_column="", extras=None):
     """Write the verdicts back into a copy of the operator's own SDR.
 
@@ -6971,6 +7182,7 @@ def write_sdr_verdicts(sdr_path, meta, results, out_path, qa_column="", extras=N
     fill_skip = PatternFill("solid", fgColor="E7E6E6")
     font_pass = Font(color="006100", bold=True)
     font_fail = Font(color="9C0006", bold=True)
+    font_note = Font(color="9C6500", bold=True)
     font_skip = Font(color="595959", bold=True)
 
     for r in results:
@@ -6978,7 +7190,7 @@ def write_sdr_verdicts(sdr_path, meta, results, out_path, qa_column="", extras=N
         if not row:
             continue
         status = r.get("status", "")
-        verdict = {"PASS": "Pass", "FAIL": "Fail", "SKIPPED": "Not Tested"}.get(status, status)
+        verdict = SDR_VERDICT_WORDS.get(status, status)
         reason = (r.get("reason") or "").strip()
         cell = ws.cell(row, target_col)
         cell.value = verdict
@@ -6987,6 +7199,8 @@ def write_sdr_verdicts(sdr_path, meta, results, out_path, qa_column="", extras=N
             cell.font = font_pass
         elif status == "FAIL":
             cell.fill, cell.font = fill_fail, font_fail
+        elif status == "NOT FOUND":
+            cell.fill, cell.font = fill_note, font_note
         else:
             cell.fill, cell.font = fill_skip, font_skip
         # The explanation rides along as a note so the columns stay untouched.
@@ -7008,6 +7222,8 @@ def write_sdr_verdicts(sdr_path, meta, results, out_path, qa_column="", extras=N
     headers = ["SDR Row", "Page URL", "Location", "Link/Button Name",
                "Expected Event", "Actual Event", "GA4 Property", "Result",
                "Why It Failed / Notes", "Parameter Differences",
+               "Extra Values (review)", "Verify (review)",
+               "Every Field Checked",
                "All Events Fired", "Element Clicked", "Click Method",
                "Click Verified"]
     det.append(headers)
@@ -7021,37 +7237,47 @@ def write_sdr_verdicts(sdr_path, meta, results, out_path, qa_column="", extras=N
     for r in sorted(results, key=lambda x: x.get("excel_row") or 0):
         diffs = "; ".join(
             f"{d['param']}: expected '{d['expected']}', got '{d['actual'] or '(not sent)'}'"
-            + (" [spacing only — passed]" if d.get("cosmetic") else "")
-            for d in r.get("param_diff", []) if not d["match"] or d.get("cosmetic")
+            + (" [spacing only — not counted as a failure]"
+               if _sdr_field_verdict(d) == "VERIFY" else "")
+            for d in r.get("param_diff", [])
+            if _sdr_field_verdict(d) in ("FAIL", "VERIFY")
         )
         det.append([
             r.get("excel_row"),
             r.get("page_url", ""),
             r.get("location", ""),
             r.get("button_name", ""),
-            r.get("expected_event", ""),
+            r.get("expected_event", "") or "-",
             r.get("actual_event", "") or "-",
             r.get("measurement_id", "") or "-",
-            {"PASS": "Pass", "FAIL": "Fail", "SKIPPED": "Not Tested"}.get(r.get("status"), r.get("status")),
+            SDR_VERDICT_WORDS.get(r.get("status"), r.get("status")),
             r.get("reason", "") or "",
             diffs or "-",
+            "; ".join(f"{e['param']} = '{_sdr_show(e['actual'])}'"
+                      for e in (r.get("extra_values") or [])) or "-",
+            "; ".join(f"{d['param']}: SDR '{d['expected']}' vs site '{_sdr_show(d['actual'])}'"
+                      for d in r.get("param_diff", [])
+                      if _sdr_field_verdict(d) == "VERIFY") or "-",
+            "\n".join(_sdr_field_lines(r)) or "-",
             ", ".join(r.get("fired_events", [])) or "-",
             r.get("matched_element", "") or "-",
             r.get("click_method", "") or "-",
             "Yes" if r.get("click_verified") else "No",
         ])
 
-    widths = [9, 42, 22, 32, 20, 20, 18, 11, 72, 60, 30, 34, 14, 13]
+    widths = [9, 42, 22, 32, 20, 20, 18, 11, 72, 60, 46, 46, 78, 30, 34, 14, 13]
     for i, w in enumerate(widths, start=1):
         det.column_dimensions[get_column_letter(i)].width = w
     for row in det.iter_rows(min_row=2, max_row=det.max_row):
-        row[8].alignment = Alignment(wrap_text=True, vertical="top")
-        row[9].alignment = Alignment(wrap_text=True, vertical="top")
+        for i in (8, 9, 10, 11, 12):
+            row[i].alignment = Alignment(wrap_text=True, vertical="top")
         v = row[7].value
         if v == "Fail":
             row[7].fill, row[7].font = fill_fail, font_fail
         elif v == "Pass":
             row[7].fill, row[7].font = fill_pass, font_pass
+        elif v == "Not Found":
+            row[7].fill, row[7].font = fill_note, font_note
         else:
             row[7].fill, row[7].font = fill_skip, font_skip
 
@@ -7226,7 +7452,9 @@ async def main():
         # 1) Flat report — one row per SDR case, with the reason spelled out.
         flat_rows = []
         for r in results:
-            failed = [d for d in r.get("param_diff", []) if not d["match"]]
+            failed = [d for d in r.get("param_diff", [])
+                      if _sdr_field_verdict(d) == "FAIL"]
+            counts = _sdr_field_counts(r)
             flat_rows.append({
                 "SDR Row": r["excel_row"],
                 "Page URL": r["page_url"],
@@ -7237,9 +7465,24 @@ async def main():
                 "GA4 Property": r.get("measurement_id", "") or "-",
                 "Result": r["status"],
                 "Why Failed": r["reason"] or "-",
+                "Fields Checked": sum(counts.values()),
+                "Fields Passed": counts["PASS"],
                 "Failed Params": "; ".join(
                     f"{d['param']}: expected '{d['expected']}', got '{d['actual'] or '(not sent)'}'"
                     for d in failed) or "-",
+                # The two findings a manual pass writes in the margin and a
+                # Pass/Fail column has nowhere to put: a value arrived that
+                # the sheet never asked for, and a value that is right but
+                # written differently. Neither fails the row; both are the
+                # reviewer's next piece of work.
+                "Extra Values": "; ".join(
+                    f"{e['param']} = '{_sdr_show(e['actual'])}'"
+                    for e in (r.get("extra_values") or [])) or "-",
+                "Verify": "; ".join(
+                    f"{d['param']}: SDR '{d['expected']}' vs site '{_sdr_show(d['actual'])}'"
+                    for d in r.get("param_diff", [])
+                    if _sdr_field_verdict(d) == "VERIFY") or "-",
+                "All Field Comparisons": "\n".join(_sdr_field_lines(r)) or "-",
                 "All Events Fired": ", ".join(r.get("fired_events", [])) or "-",
                 "Matched Element": r.get("matched_element", ""),
                 "Click Method": r.get("click_method", ""),

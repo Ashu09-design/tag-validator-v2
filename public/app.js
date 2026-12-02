@@ -1637,7 +1637,16 @@ async function sdrLoadResults() {
 
     const pass = rows.filter(r => r.status === 'PASS').length;
     const fail = rows.filter(r => r.status === 'FAIL').length;
+    // "Not found" is not "Fail". The control was never reached, so nothing
+    // was proved about its tag — a manual pass writes the two in different
+    // words and so does this.
+    const notFound = rows.filter(r => r.status === 'NOT FOUND').length;
     const skip = rows.filter(r => r.status === 'SKIPPED').length;
+    // Rows that passed and still left the reviewer something: a value nobody
+    // asked for, or one that is right but written differently.
+    const review = rows.filter(r =>
+        (r.extra_values || []).length ||
+        (r.param_diff || []).some(d => d.verdict === 'VERIFY')).length;
     const tile = (label, val, color) =>
         '<div class="table-card glass" style="padding:12px 18px;min-width:120px">' +
         '<div style="font-size:0.68rem;color:var(--muted);text-transform:uppercase;letter-spacing:.04em">' + label + '</div>' +
@@ -1647,7 +1656,10 @@ async function sdrLoadResults() {
     const progressTile = (d.partial && d.total_cases && d.completed < d.total_cases)
         ? tile('In progress', d.completed + '/' + d.total_cases, 'var(--c-warn)') : '';
     sum.innerHTML = progressTile + tile('Pass', pass, 'var(--c-ok)') + tile('Fail', fail, 'var(--c-bad)') +
-        tile('Not tested', skip, 'var(--c-warn)') + tile('Total', rows.length, 'var(--text)') +
+        (notFound ? tile('Not found', notFound, 'var(--c-warn)') : '') +
+        tile('Not tested', skip, 'var(--c-warn)') +
+        (review ? tile('To review', review, 'var(--c-info)') : '') +
+        tile('Total', rows.length, 'var(--text)') +
         (d.ga4_id ? tile('GA4 property',
             '<span style="font-size:0.85rem;font-family:monospace">' + escapeHtml(d.ga4_id) + '</span>',
             'var(--accent)') : '');
@@ -1673,6 +1685,7 @@ async function sdrLoadResults() {
         const map = {
             PASS: ['var(--c-ok)', 'var(--t-ok)', 'Pass'],
             FAIL: ['var(--c-bad)', 'var(--t-bad)', 'Fail'],
+            'NOT FOUND': ['var(--c-warn)', 'var(--t-warn)', 'Not found'],
             SKIPPED: ['var(--c-warn)', 'var(--t-warn)', 'Not tested']
         };
         const m = map[s] || ['var(--muted)', 'rgba(148,163,184,.12)', s];
