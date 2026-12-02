@@ -1586,7 +1586,9 @@ let sdrPollTick = 0;
 async function sdrPoll() {
     try {
         const d = await (await fetch('/api/tag-validator/status')).json();
-        sdrSetLog(d.logs || []);
+        // A server that has just been restarted answers with an empty log.
+        // Writing that over the panel wipes the run the user was reading.
+        if ((d.logs || []).length) sdrSetLog(d.logs);
         // Results are checkpointed after every page, so the table can fill in
         // as the run proceeds instead of staying blank for half an hour.
         if (++sdrPollTick % 6 === 0) await sdrLoadResults();
@@ -1600,6 +1602,25 @@ async function sdrPoll() {
             await sdrCheckResumable();
         }
     } catch (e) { /* keep polling */ }
+}
+
+// A run can be started, or resumed, somewhere other than this page: another
+// tab, or the command line. The page only ever looked for one at load, so a
+// tab that happened to be open while the server was idle stopped polling and
+// then sat there looking dead — while the audit was in fact working its way
+// through the sheet. This notices one starting and attaches to it.
+function sdrWatchForRun() {
+    setInterval(async () => {
+        if (sdrPollTimer) return;
+        try {
+            const d = await (await fetch('/api/tag-validator/status')).json();
+            if (!d.running) return;
+            sdrEl('sdrCancelBtn').classList.remove('hidden');
+            sdrEl('sdrRunBtn').disabled = true;
+            sdrPollTick = 0;
+            sdrPollTimer = setInterval(sdrPoll, 1500);
+        } catch (e) { /* server not up yet; look again next beat */ }
+    }, 5000);
 }
 
 // If a previous run stopped part-way, offer to continue it rather than
@@ -1774,4 +1795,5 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!sdrPollTimer) sdrPollTimer = setInterval(sdrPoll, 1500);
         }
     }).catch(() => {});
+    sdrWatchForRun();
 });
