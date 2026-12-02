@@ -6537,6 +6537,7 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                                 pact = _sdr_actual_value(actual_params, pname)
                                 ok = _sdr_param_matches(pname, pexp, pact, page_url)
                                 cosmetic = False
+                                nameless = False
                                 if not ok and _sdr_cosmetic_match(pexp, pact):
                                     # Same value, written differently. Counts as a pass.
                                     ok = True
@@ -6550,9 +6551,19 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                                     # right. The team reads it the same way — "link
                                     # location needs to be updated instead of file
                                     # location" — and passes the row.
-                                    same = sorted({k.split('.')[-1] for k, v in actual_params.items()
-                                                   if _norm_str(v) == _norm_str(pexp)
-                                                   and k.split('.')[-1] != pname})
+                                    elsewhere = {k.split('.')[-1] for k, v in actual_params.items()
+                                                 if _norm_str(v) == _norm_str(pexp)
+                                                 and k.split('.')[-1] != pname}
+                                    # A parameter with no name is not another
+                                    # name. These download hits carry the link
+                                    # text under an empty key - Omnibug draws it
+                                    # as a row with nothing in the left column,
+                                    # and no report can read it back. Being on
+                                    # the wire is not the same as being sent, so
+                                    # the row still fails; it just fails saying
+                                    # exactly what it found.
+                                    nameless = any(not k.strip() for k in elsewhere)
+                                    same = sorted(k for k in elsewhere if k.strip())
                                     if same:
                                         ok = True
                                         cosmetic = True
@@ -6594,6 +6605,11 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                                             reasons.append(
                                                 f"{pname}: expected '{pexp}' but not sent on this event "
                                                 f"(it is on the {', '.join(anywhere)} hit)")
+                                        elif nameless:
+                                            reasons.append(
+                                                f"{pname}: expected '{pexp}' — the value is on the "
+                                                f"hit but under a parameter with no name at all, so "
+                                                f"nothing can read it back as {pname}")
                                         else:
                                             reasons.append(
                                                 f"{pname}: expected '{pexp}' but not present on the GA4 hit")
