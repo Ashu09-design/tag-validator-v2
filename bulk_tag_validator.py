@@ -4510,6 +4510,7 @@ def parse_sdr_file(sdr_path, sheet_name=None, base_url=""):
             lu = expected_params.get('link_url') or ''
             tail = re.sub(r'[?#].*$', '', lu).rstrip('/').rsplit('/', 1)[-1]
             name = tail or lu
+        name = _sdr_ident_clean(name)
 
         # "All Pages" / "Global" rows still need a concrete page to test on.
         eff = page_url
@@ -4530,7 +4531,10 @@ def parse_sdr_file(sdr_path, sheet_name=None, base_url=""):
             # page. It is reported as untested rather than dropped.
             "identifiable": bool(name or expected_params.get('link_text')
                                  or expected_params.get('link_url')),
-            "link_text": expected_params.get('link_text', '') or name,
+            # The identifier used to find the control. expected_params keeps
+            # the sheet's own wording for the comparison; this one is cleaned
+            # so the page can actually be searched for it.
+            "link_text": _sdr_ident_clean(expected_params.get('link_text', '')) or name,
             "link_url": expected_params.get('link_url', ''),
             "expected_event": expected_event,
             "expected_params": expected_params,
@@ -4674,6 +4678,36 @@ def _sdr_param_matches(pname, expected, actual, base_url=""):
             if e_stem and e_stem == a_stem:
                 return True
     return _norm_str(exp) == _norm_str(act)
+
+
+_SDR_QUOTES = '“”‘’' + '"' + "'"
+
+
+def _sdr_ident_clean(v):
+    """A cell read as the name of a control, not as a spreadsheet wrote it.
+
+    A bare + or - makes Excel try to evaluate the cell, so icon rows get
+    typed as '"+"' or '="+"'. The quotes and the leading = belong to the
+    spreadsheet, not to the control, and searching a page for '"=+"' finds
+    nothing at all.
+    """
+    s = str(v or '').strip()
+    for _ in range(3):
+        while len(s) >= 2 and s[0] in _SDR_QUOTES and s[-1] in _SDR_QUOTES:
+            s = s[1:-1].strip()
+        if not s.startswith('='):
+            break
+        s = s[1:].strip()
+    return s
+
+
+def _sdr_ident_weak(v):
+    """True when this names nothing a page could be searched for.
+
+    "+", ">", "x" and the like. Fewer than three letters or digits is not an
+    identifier, however confidently the sheet writes it.
+    """
+    return len(re.sub(r'[^a-z0-9]+', '', _norm_str(v))) < 3
 
 
 def _sdr_label_norm(v):
@@ -4923,6 +4957,22 @@ def _sdr_score_element(case, el, base_url=""):
     name_score = _agree(case.get('button_name') or '')
     ltext_score = _agree(case.get('link_text') or '')
 
+    # A row whose name is an icon identifies nothing a page can be searched
+    # for, and the scorer was then free to settle on whatever else happened to
+    # share the row's href. The ISI opener - named '"=+"', link url "/" -
+    # was matched to the site logo, and the row came back failing on the
+    # logo's values. What such rows DO carry is a description of the control
+    # in the build's own words: link_details and link_type both read "go to
+    # isi icon", and that is in the markup. Used only when the name itself
+    # says nothing, so a row with a real name is never dragged off it.
+    desc = []
+    if _sdr_ident_weak(case.get('button_name')) and _sdr_ident_weak(case.get('link_text')):
+        prm = case.get('expected_params') or {}
+        desc = [v for v in (prm.get('link_details'), prm.get('link_type'))
+                if v and not _sdr_ident_weak(v)]
+        for v in desc:
+            name_score = max(name_score, _agree(v))
+
     # Icon-only controls carry no usable label, so let a distinctive word from
     # the sheet match the icon's own name in the markup. Generic words are
     # excluded — every button contains something called "button" or "icon".
@@ -4931,7 +4981,7 @@ def _sdr_score_element(case, el, base_url=""):
                    'outer', 'content', 'container', 'element', 'component',
                    'cmp', 'emu', 'aaaem', 'svg', 'img', 'image', 'span', 'div'}
         el_hints = set(el.get('hints') or [])
-        for want in (case.get('button_name') or '', case.get('link_text') or ''):
+        for want in (case.get('button_name') or '', case.get('link_text') or '', *desc):
             words = {w for w in re.split(r'[^a-z0-9]+', _norm_str(want))
                      if len(w) >= 4 and w not in generic}
             if words and words <= el_hints:
