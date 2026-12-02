@@ -6326,6 +6326,20 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                             return False
 
                         def _click_answered():
+                            """Has the site answered with the event the row expects?
+
+                            Carrying this element's link identity is not an answer.
+                            This site sends a generic `click` the instant a link is
+                            pressed and the row's own exit_link about five seconds
+                            later, out of a queue. Closing the window on the first
+                            shut it long before the second arrived, so every
+                            outbound link on the page came back "exit_link did not
+                            fire" while Omnibug showed it firing.
+
+                            Nor does another control's hit count, even with the
+                            right name on it: the same queue flushes earlier clicks
+                            into this window.
+                            """
                             for r in all_requests[bookmark:]:
                                 if '/g/collect' not in r["url"]:
                                     continue
@@ -6336,8 +6350,11 @@ async def validate_sdr(browser, sdr_path, start_url, sheet_name=None,
                                     if (ga4_id and ga4_mode != "any"
                                             and ev.get("measurement_id") != ga4_id):
                                         continue
-                                    if _norm_str(ev.get("event")) == want_event or _is_this_click(ev):
-                                        return True
+                                    if _norm_str(ev.get("event")) != want_event:
+                                        continue
+                                    if _is_other_click(ev):
+                                        continue
+                                    return True
                             return False
 
                         # A site that tags to two GA4 properties does not always send both
